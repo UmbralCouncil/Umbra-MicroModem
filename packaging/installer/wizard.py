@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Qt 6 setup UI; only the backend is elevated."""
+import argparse
 import os
 import codecs
 import json
@@ -7,15 +8,17 @@ from pathlib import Path
 import pwd
 import sys
 import network
+import nixos_setup
 from PySide6.QtCore import QElapsedTimer, QLockFile, QProcess, QTimer, Qt
 from PySide6.QtGui import QIcon, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout,
+                              QInputDialog, QLabel, QLineEdit, QPushButton,
                               QMessageBox, QPlainTextEdit, QProgressBar, QVBoxLayout, QWizard, QWizardPage)
 
 ROOT = Path(__file__).resolve().parents[2]
 
 class Setup(QWizard):
-    def __init__(self, initial_network=None):
+    def __init__(self, initial_network=None, initial_flake=''):
         super().__init__()
         self.setWindowTitle('Umbra MicroModem Setup')
         self.setWindowIcon(QIcon(str(ROOT / 'icons/icon.png')))
@@ -48,14 +51,27 @@ class Setup(QWizard):
         options.setTitle('Installation settings')
         form = QFormLayout(options)
         self.user = QLineEdit(pwd.getpwuid(os.getuid()).pw_name)
-        self.flake = QLineEdit('/etc/nixos/umbra#umbra-migration')
+        self.flake = QLineEdit(initial_flake)
+        self.flake.setPlaceholderText('Detect local flake or enter a path')
         form.addRow('Authorized desktop user', self.user)
         nixos = Path('/etc/NIXOS').exists()
         form.addRow('Platform', QLabel('NixOS' if nixos else 'FHS Linux / systemd'))
+        self.nixos = nixos
         if nixos:
-            form.addRow('Local flake and host', self.flake)
+            flake_row = QHBoxLayout()
+            flake_row.addWidget(self.flake)
+            browse = QPushButton('Browse')
+            browse.clicked.connect(self.browse_flake)
+            flake_row.addWidget(browse)
+            form.addRow('Local flake', flake_row)
+            self.discover = QPushButton('Discover hosts')
+            self.discover.clicked.connect(self.discover_hosts)
+            form.addRow(self.discover)
+            self.host_proc = QProcess(self)
+            self.host_proc.finished.connect(self.hosts_discovered)
+            self.host_proc.errorOccurred.connect(self.host_discovery_error)
         detail = QLabel(
-            'Installs a system-profile launcher and a scoped gateway service. Your flake is backed up before changes.'
+            'Setup adds MicroModem through a generated flake. Use micromodem-rebuild for future system rebuilds.'
             if nixos else
             'Installs the launcher under /usr/local/bin and a scoped system service. Requires Docker/Compose and networking tools.'
         )
@@ -66,7 +82,7 @@ class Setup(QWizard):
         self.live = QCheckBox('Keep the running gateway online (NixOS)')
         self.live.setEnabled(nixos)
         self.live.setChecked(nixos and Path('/sys/class/net/mm-tun0').exists())
-        self.live.setToolTip('Preserve the tunnel and reject planned network-service changes. Gateway changes wait for a later restart.')
+        self.live.setToolTip('Check the system activation plan before upgrading in place. Setup also does this automatically if it detects a running gateway.')
         self.remove.toggled.connect(lambda removing: self.live.setEnabled(nixos and not removing))
         form.addRow(self.live)
         self.consent = QCheckBox('Authorize the selected system changes for this user')
@@ -136,6 +152,52 @@ class Setup(QWizard):
         self.success = False
         self.selected_proxy = {}
 
+    def browse_flake(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Select a NixOS flake', '', 'Nix flake (flake.nix)')
+        if path:
+            self.flake.setText(path)
+
+    def discover_hosts(self):
+        try:
+            self.discovery_target, self.discovery_host = nixos_setup.local_flake(self.flake.text(), exclude=ROOT)
+        except (OSError, ValueError) as error:
+            QMessageBox.information(self, 'Select a flake', str(error))
+            return
+        command = nixos_setup.host_command(self.discovery_target)
+        self.discovery_input = self.flake.text()
+        self.discover.setEnabled(False)
+        self.discover.setText('Discovering hosts…')
+        self.host_proc.start(command[0], command[1:])
+
+    def reset_discover_button(self):
+        self.discover.setText('Discover hosts')
+        self.discover.setEnabled(True)
+
+    def host_discovery_error(self, error):
+        if error == QProcess.FailedToStart:
+            self.reset_discover_button()
+            QMessageBox.information(self, 'Host discovery failed', self.host_proc.errorString())
+
+    def hosts_discovered(self, code, *_):
+        self.reset_discover_button()
+        if self.discovery_input != self.flake.text() or self.currentId() != 1:
+            return
+        output = bytes(self.host_proc.readAllStandardOutput()).decode(errors='replace')
+        errors = bytes(self.host_proc.readAllStandardError()).decode(errors='replace')
+        try:
+            if code:
+                raise ValueError(network.redact(errors.strip(), self.auto_proxy) or 'Nix could not evaluate the flake')
+            hosts = nixos_setup.host_names(output)
+        except ValueError as error:
+            QMessageBox.information(self, 'Host discovery failed', str(error))
+            return
+        selected, accepted = QInputDialog.getItem(
+            self, 'Choose a NixOS host', 'Host', hosts,
+            hosts.index(self.discovery_host) if self.discovery_host in hosts else 0, False,
+        )
+        if accepted:
+            self.flake.setText(str(self.discovery_target) + '#' + selected)
+
     def proxy_mode_changed(self):
         mode = self.proxy_mode.currentData()
         self.proxy_url.setEnabled(mode == 'manual')
@@ -167,6 +229,13 @@ class Setup(QWizard):
         if self.currentId() == 1 and not self.consent.isChecked():
             QMessageBox.information(self, 'Review settings', 'Select the authorization checkbox to install.')
             return False
+        if self.currentId() == 1 and self.nixos:
+            try:
+                target, host = nixos_setup.local_flake(self.flake.text(), exclude=ROOT)
+            except (OSError, ValueError) as error:
+                QMessageBox.information(self, 'Select a flake', str(error))
+                return False
+            self.flake.setText(str(target) + ('#' + host if host else ''))
         if self.currentId() == self.connection_id:
             try:
                 self.proxy_settings()
@@ -239,11 +308,16 @@ class Setup(QWizard):
             self.update_elapsed()
         self.activity.setRange(0, 1)
         self.activity.setValue(1 if self.success else 0)
-        self.stage.setText('Complete' if self.success else 'Installation failed — see details below')
         if self.success:
             self.overall.setValue(self.overall.maximum())
-        self.log.appendPlainText('\nUninstalled. Configuration and secrets were preserved.' if self.success and self.remove.isChecked() else '\nInstalled. Sign out and back in, then launch Umbra MicroModem from your app menu.' if self.success
-                                 else '\nInstallation failed. Review the output above. Existing settings are preserved; a rebuild may be needed after correcting the error.')
+            self.stage.setText('Complete')
+            if self.remove.isChecked():
+                self.log.appendPlainText('\nUninstalled. Configuration and secrets were preserved.')
+            else:
+                self.log.appendPlainText('\nInstalled. Sign out and back in if needed, then launch Umbra MicroModem from your app menu.')
+        else:
+            self.stage.setText('Installation failed — see details below')
+            self.log.appendPlainText('\nInstallation failed. Review the output above.')
         self.button(QWizard.FinishButton).setEnabled(True)
 
     def reject(self):
@@ -264,6 +338,10 @@ if __name__ == '__main__':
     if not lock.tryLock(0):
         QMessageBox.information(None, 'Umbra MicroModem Setup', 'Umbra MicroModem Setup is already open.')
         sys.exit(0)
-    wizard = Setup(initial_network)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--network-stdin', action='store_true')
+    parser.add_argument('--flake', default='')
+    args, _ = parser.parse_known_args()
+    wizard = Setup(initial_network, args.flake)
     wizard.show()
     sys.exit(app.exec())

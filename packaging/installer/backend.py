@@ -2,6 +2,7 @@
 """Shared CLI/Qt installation backend. Installs only the reviewed release payload."""
 import argparse
 import json
+import hashlib
 import os
 from pathlib import Path
 import pwd
@@ -10,17 +11,20 @@ import shutil
 import subprocess
 import sys
 import time
+import tempfile
 import threading
 import fcntl
 from contextlib import contextmanager
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import network
+import nixos_setup
 from transaction import FileTransaction
 
 SOURCE = Path(__file__).resolve().parents[2]
 PROGRESS_JSON = False
 STARTED_AT = time.monotonic()
 PROXY_SETTINGS = {}
+NIXOS_WRAPPERS = Path('/var/lib/micromodem/nixos')
 
 @contextmanager
 def installation_lock(path=None):
@@ -100,126 +104,194 @@ def install(args):
         raise ValueError('Choose a non-root desktop user')
     if args.uninstall:
         return uninstall(args)
-    if Path('/sys/class/net/mm-tun0').exists() and not args.live:
-        raise ValueError('Stop the gateway first, or use --live on NixOS to preserve it')
-    if args.live and not Path('/etc/NIXOS').exists():
+    nixos = Path('/etc/NIXOS').exists()
+    if args.live and not nixos:
         raise ValueError('Live upgrades are currently supported only on NixOS')
     if not (SOURCE / 'desktop/app/dist-electron/main.cjs').is_file():
         raise ValueError('Use a built setup archive; this source checkout has no desktop payload')
-    if Path('/etc/NIXOS').exists():
+    if nixos:
         install_nixos(args)
     else:
         install_fhs(args)
     progress(6, 'Installation complete')
     print('Installation complete. Sign out and back in, then launch micromodem-gui.', flush=True)
 
-def install_nixos(args):
-    flake, sep, host = args.flake.rpartition('#')
-    if not sep or not re.fullmatch(r'[A-Za-z0-9_-]+', host):
-        raise ValueError('Specify a local flake path and host, for example /etc/nixos/umbra#umbra-migration')
-    target = Path(flake).resolve()
-    logical = Path(flake).absolute()
-    if not target.is_dir() or not (logical == Path('/etc/nixos') or Path('/etc/nixos') in logical.parents):
-        raise ValueError('NixOS flake must be a local directory beneath /etc/nixos')
-    if not re.fullmatch(r'/[A-Za-z0-9_./-]+', str(target)):
-        raise ValueError('The flake path contains unsupported characters')
-    config = target / 'flake.nix'
-    text = config.read_text()
-    original_text = text
-    marker = f'nixosConfigurations.{host} ='
-    if marker not in text:
-        raise ValueError('Cannot locate the selected host in flake.nix; import micromodem.nix manually')
-    text = text.replace('./micromodem/packaging/privileged/nixos.nix', './micromodem.nix')
-    start = text.index(marker)
-    match = re.search(r'\bmodules\s*=\s*\[', text[start:])
-    if not match:
-        raise ValueError('Cannot locate modules list; import micromodem.nix manually')
-    pos = start + match.end()
-    # Versioned root-owned snapshots make upgrades independent of the extracted tar directory.
-    snapshot = target / ('micromodem-release-' + str(time.time_ns()))
-    progress(2, 'Copying the trusted release snapshot')
-    snapshot.mkdir(mode=0o755)
-    for name in ('packaging', 'gateway', 'desktop', 'icons'):
-        copy_tree(SOURCE / name, snapshot / name)
-    if getattr(args, 'live', False):
-        capture_legacy(snapshot)
-    old_text = original_text
-    progress(3, 'Backing up and preparing NixOS configuration')
-    fragment = target / 'micromodem.nix'
-    old_fragment = fragment.read_text() if fragment.exists() else None
-    if fragment.exists():
-        shutil.copy2(fragment, target / ('micromodem.nix.backup-' + str(time.time_ns())))
-    if old_fragment is not None:
-        replacement = './' + snapshot.name + '/packaging/privileged/nixos.nix'
-        updated, count = re.subn(r'\./micromodem-release-[0-9]+/packaging/privileged/nixos\.nix',
-                                 replacement, old_fragment)
-        if count != 1:
-            raise ValueError('Existing micromodem.nix has a custom import; preserve it and update its source path manually')
-        fragment.write_text(updated)
-    else:
-        fragment.write_text('{ ... }: {\n  imports = [ ' + './' + snapshot.name + '/packaging/privileged/nixos.nix' + ' ];\n'
-                            '  services.micromodem = { enable = true; installDesktop = true; users = [ ' + json.dumps(args.user) + ' ]; };\n}\n')
-    os.chmod(fragment, 0o644)
-    if './micromodem.nix' not in text[pos:pos + 500]:
-        backup = target / ('flake.nix.backup-' + str(time.time_ns()))
-        shutil.copy2(config, backup)
-        config.write_text(text[:pos] + '\n        ./micromodem.nix' + text[pos:])
-    elif text != original_text:
-        shutil.copy2(config, target / ('flake.nix.backup-' + str(time.time_ns())))
-        config.write_text(text)
+def nix_eval_json(command, *, legacy_root=None):
+    result = subprocess.run(command, text=True, capture_output=True)
+    impure = False
+    if result.returncode and legacy_root is not None:
+        legacy_module = re.escape(str(legacy_root)) + r'/micromodem-release-[0-9]+/packaging/privileged/nixos[.]nix'
+        impure = bool(re.search(r"access to absolute path '" + legacy_module +
+                                r"' is forbidden in pure evaluation mode", result.stderr))
+        if impure:
+            print('The existing MicroModem import uses an absolute path. Retrying with --impure.', flush=True)
+            result = subprocess.run([*command, '--impure'], text=True, capture_output=True)
+    if result.stderr:
+        print(network.redact(result.stderr, PROXY_SETTINGS), file=sys.stderr, end='', flush=True)
+    result.check_returncode()
+    return result.stdout, impure
+
+
+def write_wrapper(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.setup-', delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.close()
+            os.replace(staged, path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def gateway_running():
+    return Path('/sys/class/net/mm-tun0').exists()
+
+
+def configure_nixos(args, *, removing=False):
+    live = not removing and (args.live or gateway_running())
+    target, requested = nixos_setup.local_flake(args.flake, exclude=SOURCE)
+    wrapper_root = NIXOS_WRAPPERS.resolve()
+    if wrapper_root.is_relative_to(target) or target.is_relative_to(wrapper_root):
+        raise ValueError('Select the original NixOS flake outside the installer wrapper directory')
+    progress(2, 'Discovering NixOS hosts')
+    host_output, _ = nix_eval_json(nixos_setup.host_command(target))
+    hosts = nixos_setup.host_names(host_output)
+    host = nixos_setup.select_host(hosts, requested)
+    print(f'Selected NixOS host {host} in {target}', flush=True)
+
+    key = hashlib.sha256(os.fsencode(target) + b'\0' + host.encode()).hexdigest()
+    wrapper = wrapper_root / key
+    wrapper.mkdir(parents=True, exist_ok=True, mode=0o700)
+    config = wrapper / 'flake.nix'
+    ref = nixos_setup.flake_ref(wrapper) + '#micromodem'
+    previous = config.read_bytes() if config.exists() else None
+    snapshot = None
+    written = False
     try:
-        if getattr(args, 'live', False):
-            progress(4, 'Building the system and checking the live activation plan')
-            verify_live_activation('path:' + str(target) + '#' + host)
+        if not removing:
+            progress(3, 'Preparing the installer-owned NixOS configuration')
+            snapshot = Path(tempfile.mkdtemp(prefix='micromodem-release-', dir=wrapper))
+            for name in ('packaging', 'gateway', 'desktop', 'icons'):
+                copy_tree(SOURCE / name, snapshot / name)
+        generated = nixos_setup.wrapper_text(target, host, snapshot=snapshot.name if snapshot else None,
+                                             user=args.user, rebuild_ref=ref)
+        write_wrapper(config, generated.encode())
+        written = True
+        expression = ('host: host.config.services.micromodem.enable or false' if removing
+                      else 'host: with host.config.services.micromodem; enable && installDesktop')
+        state, impure = nix_eval_json([
+            'nix', '--extra-experimental-features', 'nix-command flakes',
+            'eval', '--no-write-lock-file', '--json',
+            nixos_setup.flake_ref(wrapper) + '#nixosConfigurations.micromodem',
+            '--apply', expression,
+        ], legacy_root=target)
+        if json.loads(state) is not (not removing):
+            raise ValueError('The generated configuration did not ' +
+                             ('disable MicroModem' if removing else 'enable the MicroModem service and desktop'))
+        rebuild_flags = ['--no-write-lock-file']
+        if impure:
+            rebuild_flags.append('--impure')
+            if snapshot is not None:
+                write_wrapper(config, nixos_setup.wrapper_text(
+                    target, host, snapshot=snapshot.name, user=args.user, rebuild_ref=ref, impure=True,
+                ).encode())
+        if not removing and (live or gateway_running()):
+            capture_legacy(snapshot)
+            install_live_nixos(ref, rebuild_flags)
         else:
             progress(4, 'Preparing the NixOS system build')
-        progress(5, 'Building and activating the system configuration')
-        run('nixos-rebuild', 'switch', '--flake', 'path:' + str(target) + '#' + host)
+            progress(5, 'Building and activating the system configuration')
+            run('nixos-rebuild', 'switch', '--flake', ref, *rebuild_flags)
     except Exception:
-        config.write_text(old_text)
-        if old_fragment is not None:
-            fragment.write_text(old_fragment)
-        else:
-            fragment.unlink(missing_ok=True)
+        if written:
+            if previous is None:
+                config.unlink()
+            else:
+                write_wrapper(config, previous)
+        if snapshot is not None:
+            shutil.rmtree(snapshot)
         raise
+
+    for old in wrapper.glob('micromodem-release-*'):
+        if old != snapshot and old.is_dir() and not old.is_symlink():
+            try:
+                shutil.rmtree(old)
+            except OSError as error:
+                print(f'Could not remove unused installer payload {old}: {error}', file=sys.stderr)
+    print(f"Generated rebuild command: sudo nixos-rebuild switch --flake {ref} {' '.join(rebuild_flags)}", flush=True)
+    if not removing:
+        print('Use sudo micromodem-rebuild switch for future rebuilds.', flush=True)
+
+
+def install_nixos(args):
+    configure_nixos(args)
+
 
 def capture_legacy(snapshot):
     state = Path('/var/lib/micromodem/gateway')
     env = state / '.env'
-    if not Path('/sys/class/net/mm-tun0').exists() or not env.exists() or 'WIFI_PSK_FILE=' in env.read_text():
+    if not gateway_running() or not env.exists() or 'WIFI_PSK_FILE=' in env.read_text():
         return
-    # Only trusted code/build assets enter the store, never credentials or config.
+    # Carry only the trusted scripts needed to control the existing legacy session.
     dest = snapshot / 'gateway-legacy'
     dest.mkdir(mode=0o755)
-    for name in ('micromodem-gateway', 'compose.yml'):
+    for name in ('micromodem-gateway', 'compose.yml', 'downstream'):
         source = (state / name).resolve(strict=True)
-        if not str(source).startswith('/nix/store/'):
-            raise ValueError('Live upgrade requires the prior trusted Nix assets')
-        shutil.copy2(source, dest / name)
-        if name == 'micromodem-gateway':
-            script = (dest / name).read_text()
-            (dest / name).write_text('#!/bin/sh\n' + script.split('\n', 1)[1])
-    source = (state / 'downstream').resolve(strict=True)
-    if not str(source).startswith('/nix/store/'):
-        raise ValueError('Untrusted legacy downstream assets')
-    copy_tree(source, dest / 'downstream')
+        if not source.is_relative_to('/nix/store'):
+            raise ValueError('Live upgrade requires the prior gateway assets from the Nix store')
+        if name == 'downstream':
+            copy_tree(source, dest / name)
+        else:
+            shutil.copy2(source, dest / name)
+    script = dest / 'micromodem-gateway'
+    script.write_text('#!/bin/sh\n' + script.read_text().split('\n', 1)[1])
 
-def verify_live_activation(flake):
-    result = stream_command(['nixos-rebuild', 'dry-activate', '--flake', flake])
-    if getattr(result, 'output_truncated', False):
-        raise ValueError('Activation output exceeded the inspection limit; no live switch was attempted')
-    if getattr(result, 'returncode', 0):
-        raise ValueError('Dry activation failed; no live switch was attempted')
-    allowed = {'micromodem.service', 'micromodem.socket', 'systemd-tmpfiles-resetup.service',
-               'sysinit-reactivation.target', 'nixos-activation.service'}
-    for line in result.stdout.splitlines():
-        if any(word in line.lower() for word in ('restart', 'stop', 'start', 'reload')):
-            units = re.findall(r'[A-Za-z0-9_@.:-]+\.(?:service|socket|target|mount|timer)', line)
-            unknown = set(units) - allowed
-            if unknown:
-                raise ValueError('Live upgrade refused: activation would affect ' + ', '.join(sorted(unknown)))
-    if not any(word in result.stdout.lower() for word in ('would', 'following')):
-        raise ValueError('Cannot verify activation plan; refusing a live switch')
+
+def check_live_activation(plan):
+    allowed_units = {
+        'micromodem.service', 'micromodem.socket', 'systemd-tmpfiles-resetup.service',
+        'sysinit-reactivation.target', 'nixos-activation.service',
+    }
+    # Desktop profile changes can refresh authorization and bus configuration.
+    # Restarting the system bus would disconnect network services.
+    desktop_actions = {
+        'stop': {'polkit.service'},
+        'start': {'polkit.service'},
+        'reload': {'dbus-broker.service', 'dbus.service'},
+    }
+    if 'would activate the configuration' not in plan:
+        raise ValueError('Could not read the NixOS activation plan. The running system was left in place.')
+    for line in plan.splitlines():
+        if line.startswith('would restart systemd'):
+            raise ValueError('Live upgrade refused because the switch would restart systemd')
+        change = re.match(r'^would (stop|start|reload|restart) the following (user )?units: (.+)$', line)
+        if change:
+            action, user_units, units = change.groups()
+            allowed = allowed_units | desktop_actions.get(action, set()) if not user_units else set()
+            unexpected = set(units.split(', ')) - allowed
+            if unexpected:
+                raise ValueError('Live upgrade refused because the switch would affect ' + ', '.join(sorted(unexpected)))
+
+
+def install_live_nixos(ref, rebuild_flags):
+    progress(4, 'Building the update while the gateway runs')
+    with tempfile.TemporaryDirectory(prefix='micromodem-live-') as work:
+        result_link = Path(work) / 'system'
+        run('nix', '--extra-experimental-features', 'nix-command flakes', 'build',
+            ref.removesuffix('#micromodem') + '#nixosConfigurations.micromodem.config.system.build.toplevel',
+            '--out-link', str(result_link), *rebuild_flags)
+        candidate = str(result_link.resolve(strict=True))
+        activation = ['--store-path', candidate]
+        current = Path('/run/current-system').resolve(strict=True)
+        plan = stream_command(['nixos-rebuild', 'dry-activate', *activation])
+        if plan.returncode or plan.output_truncated:
+            raise ValueError('Could not verify the NixOS activation plan. The running system was left in place.')
+        check_live_activation(plan.stdout)
+        if Path('/run/current-system').resolve(strict=True) != current:
+            raise ValueError('The running NixOS generation changed during setup. Run setup again.')
+        progress(5, 'Activating the update with the gateway running')
+        run('nixos-rebuild', 'switch', *activation)
+
 
 def install_fhs(args):
     progress(2, 'Checking host tools and Docker Compose')
@@ -292,28 +364,8 @@ def uninstall(args):
     if Path('/sys/class/net/mm-tun0').exists():
         raise ValueError('Stop the gateway and disable workload routes in the app before uninstalling')
     if Path('/etc/NIXOS').exists():
-        flake, sep, host = args.flake.rpartition('#')
-        if not sep or not re.fullmatch(r'[A-Za-z0-9_-]+', host):
-            raise ValueError('Specify the local flake and host')
-        target = Path(flake).resolve()
-        logical = Path(flake).absolute()
-        if not (logical == Path('/etc/nixos') or Path('/etc/nixos') in logical.parents):
-            raise ValueError('Expected a flake beneath /etc/nixos')
-        config = target / 'flake.nix'
-        old = config.read_text()
-        if './micromodem.nix' not in old:
-            raise ValueError('No setup-generated Umbra MicroModem import found')
-        backup = target / ('flake.nix.backup-' + str(time.time_ns()))
-        shutil.copy2(config, backup)
-        progress(3, 'Backing up and removing the setup module import')
-        config.write_text(old.replace('./micromodem.nix', ''))
-        try:
-            progress(4, 'Building the system without Umbra MicroModem')
-            run('nixos-rebuild', 'switch', '--flake', 'path:' + str(target) + '#' + host)
-        except Exception:
-            config.write_text(old)
-            raise
-        print('Removed module import. Source snapshots and secrets are preserved.')
+        configure_nixos(args, removing=True)
+        print('Disabled MicroModem in the generated configuration. Settings and secrets are preserved.')
     else:
         progress(3, 'Stopping and unregistering Umbra MicroModem control services')
         run('systemctl', 'disable', '--now', 'micromodem.socket', 'micromodem.service')
@@ -345,9 +397,9 @@ def main():
     p.add_argument('--no-proxy', action='store_true', help='Use direct connections for installer downloads')
     p.add_argument('--proxy-bypass', default='', help='Comma-separated proxy bypass hosts')
     p.add_argument('--proxy-stdin', action='store_true', help=argparse.SUPPRESS)
-    p.add_argument('--live', action='store_true', help='NixOS: preserve running gateway and preflight activation')
+    p.add_argument('--live', action='store_true', help='NixOS: check the activation plan and upgrade while the gateway stays online')
     p.add_argument('--uninstall', action='store_true', help='Remove installed code; preserve configuration and secrets')
-    p.add_argument('--flake', default='/etc/nixos/umbra#umbra-migration')
+    p.add_argument('--flake', default='', help='Local NixOS flake directory or flake.nix, optionally followed by #HOST')
     args = p.parse_args()
     PROGRESS_JSON = args.progress_json
     try:

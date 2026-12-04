@@ -38,7 +38,10 @@ Build the setup archive with `./build-setup-release`, extract
 `dist-release/micromodem-1.0.0-setup-x86_64.tar.gz`, and run `./setup` from the
 extracted directory. The Qt wizard supports NixOS and systemd-based FHS Linux;
 `./setup --cli` uses the same installation backend. On NixOS, select your host
-flake (for this setup, `/etc/nixos/umbra#umbra-migration`).
+flake and use **Discover hosts**, or pass `--flake 'PATH#HOST'` in CLI mode.
+Setup adds the module through a generated flake and leaves your configuration
+files untouched. Use `sudo micromodem-rebuild switch` for subsequent rebuilds
+that keep MicroModem installed.
 
 The installed desktop talks to a root-owned Rust helper through
 `/run/micromodem/control.sock`. Only members of the `micromodem` group can

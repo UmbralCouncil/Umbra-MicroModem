@@ -64,9 +64,9 @@ left unchanged while the user's connection was needed.
   SIGKILL across all replacement operations. Group grants and Docker activation
   may remain after a failed installation. Backups may need manual recovery after
   interruption. NixOS source rollback cannot undo every activation side effect.
-- The installer supports a documented literal NixOS flake layout. More customized
-  module composition can require manual integration. Shell command outputs and
-  third-party tool behavior can change with future package updates.
+- NixOS setup evaluates host names and uses the selected host’s `extendModules`
+  through an installer-owned flake. Future rebuilds use `micromodem-rebuild`
+  to include this module without editing the original configuration.
 - A WPA2 PSK is still a usable network secret. Root and Docker administrators can
   access it; root-owned storage and redaction are not encryption at rest.
 - No reboot, network reset or package activation was performed for this review.

@@ -46,7 +46,7 @@ cp packaging/rust-backend/Cargo.toml packaging/rust-backend/Cargo.lock "$release
 cp packaging/rust-backend/README.md "$release/packaging/rust-backend/"
 cp -R packaging/rust-backend/src "$release/packaging/rust-backend/src"
 cp -R packaging/rust-backend/tests "$release/packaging/rust-backend/tests"
-cp packaging/installer/backend.py packaging/installer/wizard.py packaging/installer/network.py packaging/installer/launch.py packaging/installer/transaction.py packaging/installer/desktop-launcher packaging/installer/micromodem.desktop "$release/packaging/installer/"
+cp packaging/installer/backend.py packaging/installer/nixos_setup.py packaging/installer/wizard.py packaging/installer/network.py packaging/installer/launch.py packaging/installer/transaction.py packaging/installer/desktop-launcher packaging/installer/micromodem.desktop "$release/packaging/installer/"
 cp setup flake.lock "$release/"
 cp packaging/installer/runtime-flake.nix "$release/flake.nix"
 cp packaging/installer/README.md "$release/README.md"

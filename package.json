@@ -1,5 +1,6 @@
 {
-  "name": "umbra-micromodem-desktop",
+  "name": "micromodem",
+  "desktopName": "micromodem.desktop",
   "version": "1.0.0",
   "private": true,
   "description": "Desktop control center for Umbra MicroModem",

@@ -13,14 +13,38 @@ CLI alternative:
 ./setup --cli --user YOUR_LOGIN --flake /etc/nixos/umbra#umbra-migration
 ```
 
-NixOS writes a root-owned versioned source snapshot and a `micromodem.nix`
-fragment alongside the selected flake, backs up modified files, imports the
-fragment into the selected host, and runs nixos-rebuild. The desktop command
-appears in `/run/current-system/sw/bin/micromodem-gui`. The automated edit
-supports a literal `nixosConfigurations.HOST` with a literal modules list;
-other configurations require manually importing the generated module. Review
-configuration backups after a failed rebuild. Re-running setup creates a new
-snapshot and preserves `/etc/micromodem/config.json`.
+### NixOS flakes and rebuilds
+
+The wizard accepts a local directory or a `flake.nix` file and offers a
+**Discover hosts** button. CLI setup accepts either path with an optional
+`#HOST`. With no path, setup searches from the working directory up through
+its parents, then checks `/etc/nixos` and a single flake directly beneath it.
+Setup evaluates the flake's `nixosConfigurations` output. It selects a sole
+host or a hostname match automatically. When several names remain, use the
+wizard or pass `--flake 'PATH#HOST'`.
+
+Setup automatically adds the MicroModem module to the selected host through an
+installer-owned flake under `/var/lib/micromodem/nixos`. It leaves the original
+flake, lock file, and modules untouched. Use the installed command for routine
+system rebuilds so MicroModem persists:
+
+```sh
+sudo micromodem-rebuild switch
+```
+
+This rebuild uses the current contents of your original configuration and
+adds MicroModem. Running `nixos-rebuild` against the original flake directly
+uses only the imports managed in that flake. Setup also prints the generated
+target for use with `nixos-rebuild --flake TARGET --no-write-lock-file`.
+For older setup-generated absolute MicroModem imports, setup retries with
+`--impure` and includes that flag in the generated rebuild command.
+The desktop command is `/run/current-system/sw/bin/micromodem-gui`.
+
+NixOS updates keep the prior wrapper available for rollback during setup,
+remove superseded installer payloads after a successful rebuild, and preserve
+`/etc/micromodem/config.json`. Setup creates no persistent configuration
+backups. Files created by earlier installer versions in the original flake
+directory are left in place.
 
 FHS installation currently requires systemd, Docker/Compose, Python 3,
 iproute2, nftables, diffutils (`cmp`), coreutils, and NetworkManager or suitable
@@ -53,12 +77,6 @@ and local Electron runtime. Archive metadata is normalized; a byte-identical
 cross-machine build is not yet guaranteed. The archive contains no `.env`,
 passwords, runtime state, Git data, or node_modules.
 
-Uninstall: stop the gateway in the app first. On NixOS remove the generated
-module import and rebuild, then remove unused snapshots when no longer needed.
-On FHS disable the micromodem socket and service, remove its units and installed
-files, and reload systemd. Remove users from the micromodem group. Configuration
-and state should be deleted only if explicitly desired. An automated uninstall is available below. FHS file replacements roll back on ordinary errors; power-loss recovery and external service changes remain separate concerns.
-
 ## Workload routing
 
 The dropdown below “Route this computer” fetches running systemd services.
@@ -83,17 +101,27 @@ Setup also supports `./setup --cli --user YOUR_LOGIN --uninstall` (supply
 `--flake` on NixOS), or select Uninstall in the wizard. Stop the gateway and
 remove workload routes first. Uninstall preserves secrets, runtime state,
 Docker, and FHS group membership. Remove group membership explicitly if desired.
-NixOS source snapshots remain for rollback. FHS installation requires stopping
-an active gateway before an upgrade; code and unit files are restored after ordinary installation errors.
+On NixOS uninstall activates a generated configuration with MicroModem
+disabled and removes installer-owned payloads after the rebuild. If the
+original host configuration independently enables MicroModem, keep using the
+generated target printed by uninstall or remove that integration yourself
+before rebuilding directly from the original flake. On FHS an active gateway
+must be stopped before an upgrade. Code and unit files are restored after
+ordinary installation errors.
 
-NixOS live upgrade: `./setup --cli --user YOUR_LOGIN --flake /etc/nixos/umbra#umbra-migration --live`
-preserves the running tunnel and existing routes. It retains trusted legacy
-control assets for that session and refuses activation if the dry-activation
-plan changes units outside the helper and activation bookkeeping. New gateway
-network/security behavior takes effect at the next deliberately requested
-restart, which will interrupt routing. The helper/desktop update itself does
-not restart containers or network services. A zero-interruption outcome still
-needs verification on the actual host; do not bypass a refused activation plan.
+### Upgrade with a running gateway
+
+When NixOS setup detects a running gateway, it builds the upgrade while the
+gateway runs. It checks the activation plan and switches to that same system
+build in the current session. The desktop and control helper can update while
+the tunnel, containers, and routes keep running. Gateway changes that require
+recreating the tunnel apply the next time you deliberately restart the gateway.
+
+Select **Keep the running gateway online** in the wizard or pass `--live` to
+request the checked switch explicitly. If the plan would restart Docker,
+networking, firewall units, or other unrelated services, setup stops before
+switching. With the gateway stopped and that option off, setup uses the normal
+NixOS switch.
 
 ## Setup progress
 

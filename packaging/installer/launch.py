@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import network
+import nixos_setup
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -13,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('--cli', action='store_true')
+    parser.add_argument('--flake', default='')
     parser.add_argument('--proxy', default=None)
     parser.add_argument('--no-proxy', action='store_true')
     parser.add_argument('--proxy-bypass', default='')
@@ -30,6 +32,9 @@ def main():
     network.apply(settings)
     payload = (json.dumps(settings) + '\n').encode()
     if args.cli:
+        if Path('/etc/NIXOS').exists():
+            target, host = nixos_setup.local_flake(args.flake, exclude=ROOT)
+            remaining += ['--flake', str(target) + ('#' + host if host else '')]
         command = [sys.executable, '-I', str(ROOT / 'packaging/installer/backend.py'), '--proxy-stdin', *remaining]
         if os.geteuid() != 0:
             command.insert(0, 'sudo')
@@ -58,7 +63,7 @@ def main():
                     return result.returncode
                 runtime = result.stdout.strip()
         python = str(Path(runtime) / 'bin/python3')
-    return subprocess.run([python, str(ROOT / 'packaging/installer/wizard.py'), '--network-stdin', *remaining],
+    return subprocess.run([python, str(ROOT / 'packaging/installer/wizard.py'), '--network-stdin', '--flake', args.flake, *remaining],
                           input=(json.dumps({'mode': mode, 'settings': settings}) + '\n').encode()).returncode
 
 
