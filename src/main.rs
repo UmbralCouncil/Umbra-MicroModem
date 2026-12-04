@@ -6,8 +6,6 @@ use std::{
     process::Command,
     time::Duration,
 };
-mod gateway;
-mod gui;
 
 const DEFAULT_PORTS: &[u16] = &[8228, 8282, 1080, 10808, 9050, 7890, 3128, 8080];
 const KNOWN_HOSTS: &[Ipv4Addr] = &[
@@ -73,10 +71,6 @@ fn main() {
         return;
     }
     let command = args.first().map(String::as_str).unwrap_or("scan");
-    if command == "gui" {
-        run_gui();
-        return;
-    }
     if command != "scan" {
         eprintln!("unknown command: {command}");
         print_help();
@@ -159,7 +153,7 @@ fn run_scan(
 
 fn print_help() {
     println!(
-        "Usage: micromodem [scan] [--host IPV4] [--port PORT] [--timeout-ms N] [--json] [-v|--verbose]\n       micromodem gui\n\nScan Android USB/RNDIS/Wi-Fi networks for SOCKS5 and HTTP proxies.\nEnvironment: MM_CANDIDATES=IP:PORT,... and MM_PORTS=PORT,..."
+        "Usage: micromodem [scan] [--host IPV4] [--port PORT] [--timeout-ms N] [--json] [-v|--verbose]\n\nScan Android USB/RNDIS/Wi-Fi networks for SOCKS5 and HTTP proxies.\nEnvironment: MM_CANDIDATES=IP:PORT,... and MM_PORTS=PORT,..."
     );
 }
 
@@ -248,7 +242,10 @@ fn interface_score(name: &str) -> u8 {
     let device = format!("/sys/class/net/{name}/device");
     let driver = std::fs::read_link(format!("{device}/driver"))
         .ok()
-        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
         .unwrap_or_default();
     let is_usb = std::fs::canonicalize(&device)
         .ok()
@@ -505,11 +502,6 @@ fn esc(s: &str) -> String {
 fn to_json(interfaces: &[Interface], findings: &[Finding]) -> String {
     format!("{{\"interfaces\":[{}],\"proxies\":[{}]}}", interfaces.iter().map(|i| format!("{{\"name\":\"{}\",\"addresses\":[{}],\"gateway\":{},\"score\":{}}}", esc(&i.name), i.addresses.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(","), i.gateway.map(|g| format!("\"{g}\"")).unwrap_or("null".into()), i.score)).collect::<Vec<_>>().join(","), findings.iter().map(|f| format!("{{\"host\":\"{}\",\"port\":{},\"kind\":\"{}\",\"udp_associate\":{},\"source\":\"{}\"}}", f.host, f.port, match f.kind { Kind::Socks5 {..} => "socks5", Kind::HttpConnect => "http_connect", Kind::OpenTcp => "open_tcp" }, matches!(f.kind, Kind::Socks5 { udp_associate: true }), esc(&f.source))).collect::<Vec<_>>().join(","))
 }
-
-fn run_gui() {
-    gui::run();
-}
-
 
 #[cfg(test)]
 mod tests {

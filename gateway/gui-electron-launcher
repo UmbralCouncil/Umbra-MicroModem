@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+release_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+export MICROMODEM_GATEWAY_DIR="$release_dir/gateway"
+export MICROMODEM_SCANNER="$release_dir/bin/micromodem"
+unset ELECTRON_RUN_AS_NODE
+
+if [ -e /etc/NIXOS ]; then
+  if command -v electron >/dev/null 2>&1; then
+    exec electron "$release_dir/app" "$@"
+  fi
+  if command -v nix >/dev/null 2>&1; then
+    exec nix --extra-experimental-features 'nix-command flakes' shell \
+      nixpkgs#electron --command electron "$release_dir/app" "$@"
+  fi
+fi
+
+exec "$release_dir/electron/electron" --disable-setuid-sandbox "$release_dir/app" "$@"

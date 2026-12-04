@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+unset ELECTRON_RUN_AS_NODE
+export MICROMODEM_SCANNER=/usr/local/lib/micromodem/bin/micromodem
+exec /usr/local/lib/micromodem/electron/electron /usr/local/lib/micromodem/app "$@"

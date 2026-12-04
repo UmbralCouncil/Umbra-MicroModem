@@ -12,17 +12,34 @@ services:
     environment:
       TUN: mm-tun0
       MTU: ${TUN_MTU:-1400}
+      # SOCKS cannot carry ICMP, but older consoles use echo probes while
+      # reporting their network/MTU test result.
+      ICMP: ${TUN_ICMP:-reply}
       CONFIG_ROUTES: "0"
       SOCKS5_ADDR: ${SOCKS5_ADDR:?set SOCKS5_ADDR in gateway/.env}
       SOCKS5_PORT: ${SOCKS5_PORT:-8282}
       SOCKS5_UDP_MODE: ${SOCKS5_UDP_MODE:-udp}
+      # TFN may return an unspecified UDP relay address; give HEV the
+      # reachable address to use for UDP ASSOCIATE datagrams.
+      SOCKS5_UDP_ADDR: ${SOCKS5_UDP_ADDR:-${SOCKS5_ADDR}}
       SOCKS5_USERNAME: ${SOCKS5_USERNAME:-}
       SOCKS5_PASSWORD: ${SOCKS5_PASSWORD:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}
 
   downstream:
+    secrets:
+      - wifi_psk
     build:
       context: downstream
+      # Alpine's package fetch must reach the phone proxy on the host uplink.
+      network: host
+      args:
+        ALL_PROXY: ${BUILD_ALL_PROXY:-}
+        all_proxy: ${BUILD_ALL_PROXY:-}
+        HTTP_PROXY: ${BUILD_HTTP_PROXY:-}
+        HTTPS_PROXY: ${BUILD_HTTPS_PROXY:-}
+        http_proxy: ${BUILD_HTTP_PROXY:-}
+        https_proxy: ${BUILD_HTTPS_PROXY:-}
     container_name: micromodem-downstream
     restart: "no"
     network_mode: host
@@ -32,6 +49,11 @@ services:
     environment:
       DOWNSTREAM_IF: ${DOWNSTREAM_IF:?set DOWNSTREAM_IF in gateway/.env}
       DOWNSTREAM_MODE: ${DOWNSTREAM_MODE:-ethernet}
+      ETHERNET_IF: ${ETHERNET_IF:-}
+      ETHERNET_ADDR: ${ETHERNET_ADDR:-10.79.0.1/24}
+      ETHERNET_SUBNET: ${ETHERNET_SUBNET:-10.79.0.0/24}
+      ETHERNET_DHCP_START: ${ETHERNET_DHCP_START:-10.79.0.20}
+      ETHERNET_DHCP_END: ${ETHERNET_DHCP_END:-10.79.0.200}
       DOWNSTREAM_ADDR: ${DOWNSTREAM_ADDR:-10.77.0.1/24}
       DOWNSTREAM_SUBNET: ${DOWNSTREAM_SUBNET:-10.77.0.0/24}
       CLIENT_MTU: ${CLIENT_MTU:-1400}
@@ -39,7 +61,12 @@ services:
       DHCP_END: ${DHCP_END:-10.77.0.200}
       DHCP_LEASE: ${DHCP_LEASE:-12h}
       DNS_SERVERS: ${DNS_SERVERS:-1.1.1.1,9.9.9.9}
-      WIFI_SSID: ${WIFI_SSID:-MicroModem}
-      WIFI_PASSPHRASE: ${WIFI_PASSPHRASE:-}
+      WIFI_SSID_HEX: ${WIFI_SSID_HEX:-556d627261204d6963726f4d6f64656d}
       WIFI_CHANNEL: ${WIFI_CHANNEL:-6}
+      WIFI_BAND: ${WIFI_BAND:-}
       WIFI_COUNTRY: ${WIFI_COUNTRY:-US}
+      WIFI_CLIENT_ISOLATION: ${WIFI_CLIENT_ISOLATION:-1}
+
+secrets:
+  wifi_psk:
+    file: ${WIFI_PSK_FILE:-/var/lib/micromodem/gateway/wifi.psk}

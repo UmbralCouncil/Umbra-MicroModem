@@ -20,7 +20,7 @@ ENV TUN=mm-tun0 \
     DHCP_END=10.77.0.200 \
     DHCP_LEASE=12h \
     DNS_SERVERS=1.1.1.1,9.9.9.9 \
-    WIFI_SSID=MicroModem \
+    WIFI_SSID="Umbra MicroModem" \
     WIFI_CHANNEL=6 \
     WIFI_COUNTRY=US
 

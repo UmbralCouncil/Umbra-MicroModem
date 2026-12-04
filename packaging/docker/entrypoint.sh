@@ -28,19 +28,19 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 ip link show dev "$DOWNSTREAM_IF" >/dev/null 2>&1 || {
-  echo "MicroModem: interface not found: $DOWNSTREAM_IF" >&2
+  echo "Umbra MicroModem: interface not found: $DOWNSTREAM_IF" >&2
   exit 2
 }
 upstream_if=$(ip route get "$SOCKS5_ADDR" | awk '{ for (i=1; i<=NF; i++) if ($i == "dev") { print $(i+1); exit } }')
-[ -n "$upstream_if" ] || { echo "MicroModem: no route to $SOCKS5_ADDR" >&2; exit 2; }
-[ "$upstream_if" != "$DOWNSTREAM_IF" ] || { echo "MicroModem: upstream and downstream are both $DOWNSTREAM_IF" >&2; exit 2; }
+[ -n "$upstream_if" ] || { echo "Umbra MicroModem: no route to $SOCKS5_ADDR" >&2; exit 2; }
+[ "$upstream_if" != "$DOWNSTREAM_IF" ] || { echo "Umbra MicroModem: upstream and downstream are both $DOWNSTREAM_IF" >&2; exit 2; }
 
 /tunnel-entrypoint.sh &
 tunnel_pid=$!
 count=0
 while ! ip link show dev "$tun_if" >/dev/null 2>&1; do
   count=$((count + 1))
-  [ "$count" -lt 100 ] || { echo "MicroModem: tunnel was not created" >&2; exit 2; }
+  [ "$count" -lt 100 ] || { echo "Umbra MicroModem: tunnel was not created" >&2; exit 2; }
   kill -0 "$tunnel_pid" 2>/dev/null || { wait "$tunnel_pid"; exit $?; }
   sleep 0.2
 done
@@ -74,6 +74,7 @@ table inet micromodem {
     iifname "$DOWNSTREAM_IF" udp dport { 67, 68 } accept
     iifname "$DOWNSTREAM_IF" ip daddr $gateway_addr meta l4proto { tcp, udp } th dport 53 accept
     iifname "$DOWNSTREAM_IF" ip daddr $gateway_addr icmp type echo-request accept
+    iifname "$DOWNSTREAM_IF" ip daddr $gateway_addr tcp dport 5900 accept
     iifname "$DOWNSTREAM_IF" drop
   }
 }
@@ -126,7 +127,7 @@ if [ "$DOWNSTREAM_MODE" = wifi ]; then
   cat >/tmp/hostapd.conf <<EOF
 interface=$DOWNSTREAM_IF
 driver=nl80211
-ssid=${WIFI_SSID:-MicroModem}
+ssid="${WIFI_SSID:-Umbra MicroModem}"
 country_code=${WIFI_COUNTRY:-US}
 hw_mode=g
 channel=${WIFI_CHANNEL:-6}
@@ -140,11 +141,13 @@ EOF
   hostapd /tmp/hostapd.conf &
   hostapd_pid=$!
 elif [ "$DOWNSTREAM_MODE" != ethernet ]; then
-  echo "MicroModem: DOWNSTREAM_MODE must be ethernet or wifi" >&2
+  echo "Umbra MicroModem: DOWNSTREAM_MODE must be ethernet or wifi" >&2
   exit 2
 fi
 
 dnsmasq --keep-in-foreground --conf-file=/tmp/dnsmasq.conf &
 dnsmasq_pid=$!
-echo "MicroModem appliance is routing $DOWNSTREAM_IF through $SOCKS5_ADDR:${SOCKS5_PORT:-8228}"
+echo "Umbra MicroModem appliance is routing $DOWNSTREAM_IF through $SOCKS5_ADDR:${SOCKS5_PORT:-8228}"
+# Alpine's BusyBox ash supports wait -n; this container does not target generic POSIX sh.
+# shellcheck disable=SC3045
 wait -n "$tunnel_pid" "$dnsmasq_pid" "$unbound_pid" ${hostapd_pid:+"$hostapd_pid"}

@@ -1,35 +1,52 @@
-# MicroModem Server
+# Umbra MicroModem headless server
 
-This bundle runs the MicroModem data plane on Linux servers and Raspberry Pi
-systems. It has no GUI and requires no Rust or Nix installation.
+This bundle runs the Umbra MicroModem data plane without the desktop GUI or a Rust/Nix
+installation. It supports ordinary x86 Linux servers and Raspberry Pi systems.
 
 ## Requirements
 
 - Linux with `/dev/net/tun`
-- Docker Engine with the Compose v2 plugin (`docker compose`)
-- `iproute2`, `nftables`, and standard `sysctl` utilities on the host
+- Docker Engine
+- Docker Compose v2 (`docker compose`) or the standalone `docker-compose`
+- `iproute2`, `nftables`, and standard `sysctl` tools
 - root access for network configuration
-- `hostapd`-capable Wi-Fi hardware for access-point mode
+- an `nl80211` AP-capable adapter when using Wi-Fi mode
 
-The pinned tunnel image supports `amd64`, `arm64`, `arm/v7`, `arm/v6`, `386`,
-and `riscv64`. The downstream image is built locally from Alpine for the
-machine's native architecture.
+Arch Linux:
+
+```sh
+sudo pacman -S --needed docker docker-compose iproute2 nftables networkmanager-openvpn
+sudo systemctl enable --now docker.service
+```
+
+Debian/Ubuntu:
+
+```sh
+sudo apt update
+sudo apt install docker.io docker-compose iproute2 nftables network-manager-openvpn
+sudo systemctl enable --now docker.service
+```
+
+Umbra MicroModem accepts Debian's `docker-compose` command as well as the newer
+`docker compose` plugin.
 
 ## Start
 
 ```sh
 cp gateway/.env.example gateway/.env
-# Edit gateway/.env for the phone proxy and downstream interface.
+# Edit the phone proxy and downstream interface settings.
 ./micromodem start
 ./micromodem status
 ```
 
-Stop and remove only MicroModem's containers and network policy with:
+Stop Umbra MicroModem and remove its containers and network policy with:
 
 ```sh
 ./micromodem stop
 ```
 
-MicroModem uses host networking and narrowly scoped policy-routing/firewall
-rules because containers cannot expose a physical Wi-Fi adapter as an access
-point through an ordinary Docker bridge.
+The pinned HEV tunnel image supports `amd64`, `arm64`, `arm/v7`, `arm/v6`,
+`386`, and `riscv64`. The downstream Alpine image is built locally for the
+machine's native architecture. Umbra MicroModem uses host networking because an
+ordinary Docker bridge cannot expose a physical Wi-Fi adapter as an access
+point.

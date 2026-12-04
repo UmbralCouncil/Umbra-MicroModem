@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-release_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+release_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 gateway="$release_dir/gateway/micromodem-gateway"
 
 case "${1:-}" in

@@ -1,0 +1,62 @@
+#!/bin/sh
+set -eu
+
+project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+version=$(node -p "require('$project_dir/package.json').version")
+dist_dir="$project_dir/dist-release"
+release_name="micromodem-${version}-linux-x86_64"
+stage="$dist_dir/$release_name"
+archive="$dist_dir/$release_name.tar.gz"
+checksum="$archive.sha256"
+
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+  echo "This builder produces the Linux x86_64 release and must run on Linux x86_64." >&2
+  exit 1
+fi
+
+mkdir -p "$dist_dir"
+# A failed build must never leave an older artifact looking current.
+rm -rf -- "$stage"
+rm -f -- "$archive" "$checksum"
+cleanup() {
+  if [ "$?" -ne 0 ]; then
+    rm -rf -- "$stage"
+    rm -f -- "$archive" "$checksum"
+  fi
+}
+trap cleanup EXIT HUP INT TERM
+
+cd "$project_dir"
+npm ci
+if [ ! -x node_modules/electron/dist/electron ]; then
+  node node_modules/electron/install.js
+fi
+npm run build
+if command -v nix >/dev/null 2>&1; then
+  nix develop path:. --command cargo test --locked
+  nix develop path:. --command cargo build --release --locked
+else
+  cargo test --locked
+  cargo build --release --locked
+fi
+
+mkdir -p "$stage/app" "$stage/bin" "$stage/gateway/downstream"
+cp -R node_modules/electron/dist "$stage/electron"
+cp -R dist dist-electron icons "$stage/app/"
+cp package.json "$stage/app/package.json"
+cp target/release/micromodem "$stage/bin/micromodem"
+cp gateway/compose.yml gateway/.env.example gateway/micromodem-gateway gateway/RELEASE.md "$stage/gateway/"
+cp gateway/downstream/Dockerfile gateway/downstream/entrypoint.sh "$stage/gateway/downstream/"
+
+cp gateway/gui-electron-launcher "$stage/micromodem-gui"
+chmod 0755 "$stage/micromodem-gui" "$stage/electron/electron" "$stage/bin/micromodem" \
+  "$stage/gateway/micromodem-gateway" "$stage/gateway/downstream/entrypoint.sh"
+
+"$stage/bin/micromodem" --help | grep -q '^Usage: micromodem'
+if [ ! -e /etc/NIXOS ]; then
+  "$stage/electron/electron" --version | grep -q '^v'
+fi
+tar -C "$dist_dir" -czf "$archive" "$release_name"
+sha256sum "$archive" > "$checksum"
+sha256sum -c "$checksum"
+echo "$archive"

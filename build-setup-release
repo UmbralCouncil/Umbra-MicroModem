@@ -1,0 +1,64 @@
+#!/bin/sh
+# Build only explicit payload paths; never bundle checkout secrets, stale releases or node_modules.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+cd "$root"
+version=$(node -p 'require("./package.json").version')
+stage=$(mktemp -d)
+release="$stage/micromodem-$version"
+mkdir -p "$release/desktop/app" "$release/desktop/bin" "$release/gateway/downstream" "$release/packaging/privileged" "$release/packaging/installer" "$release/packaging/rust-backend/bin" "$root/dist-release"
+npm run typecheck
+node_modules/.bin/vite build --outDir "$stage/web"
+node_modules/.bin/esbuild electron/main.ts electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outdir="$stage/electron" --out-extension:.js=.cjs
+if command -v nix >/dev/null 2>&1; then
+  mkdir -p "$stage/nix-build"
+  cp flake.nix flake.lock Cargo.toml Cargo.lock "$stage/nix-build/"
+  cp -R src "$stage/nix-build/src"
+  mkdir -p "$stage/nix-build/packaging/rust-backend"
+  cp packaging/rust-backend/Cargo.toml packaging/rust-backend/Cargo.lock "$stage/nix-build/packaging/rust-backend/"
+  cp -R packaging/rust-backend/src "$stage/nix-build/packaging/rust-backend/src"
+  cp -R packaging/rust-backend/tests "$stage/nix-build/packaging/rust-backend/tests"
+  scanner=$(nix --extra-experimental-features 'nix-command flakes' build "path:$stage/nix-build#scanner" --no-link --print-out-paths)
+  cp "$scanner/bin/micromodem" "$release/desktop/bin/"
+  backend=$(nix --extra-experimental-features 'nix-command flakes' build "path:$stage/nix-build#rust-backend-static" --no-link --print-out-paths)
+  cp "$backend/bin/micromodem-helper-rs" "$release/packaging/rust-backend/bin/"
+else
+  echo 'Nix is required to build the portable Rust backend for the setup archive.' >&2
+  exit 1
+fi
+
+cp -R "$stage/web" "$release/desktop/app/dist"
+cp -R "$stage/electron" "$release/desktop/app/dist-electron"
+cp -R icons "$release/icons"
+cp -R icons "$release/desktop/app/icons"
+cp package.json "$release/desktop/app/"
+# FHS runtime; NixOS uses its native Electron package instead.
+if [ -d node_modules/electron/dist ]; then
+  cp -R node_modules/electron/dist "$release/desktop/electron"
+else
+  echo 'Electron runtime missing. Install locked npm dependencies before building.' >&2
+  exit 1
+fi
+cp gateway/micromodem-gateway gateway/compose.yml gateway/.env.example "$release/gateway/"
+cp gateway/downstream/Dockerfile gateway/downstream/entrypoint.sh "$release/gateway/downstream/"
+cp packaging/privileged/helper.py packaging/privileged/configuration.py packaging/privileged/workloads.py packaging/privileged/AUDIT.md packaging/privileged/RELIABILITY.md packaging/privileged/check.nix packaging/privileged/nixos.nix packaging/privileged/micromodem.service packaging/privileged/micromodem.socket "$release/packaging/privileged/"
+cp packaging/rust-backend/Cargo.toml packaging/rust-backend/Cargo.lock "$release/packaging/rust-backend/"
+cp packaging/rust-backend/README.md "$release/packaging/rust-backend/"
+cp -R packaging/rust-backend/src "$release/packaging/rust-backend/src"
+cp -R packaging/rust-backend/tests "$release/packaging/rust-backend/tests"
+cp packaging/installer/backend.py packaging/installer/wizard.py packaging/installer/network.py packaging/installer/launch.py packaging/installer/transaction.py packaging/installer/desktop-launcher packaging/installer/micromodem.desktop "$release/packaging/installer/"
+cp setup flake.lock "$release/"
+cp packaging/installer/runtime-flake.nix "$release/flake.nix"
+cp packaging/installer/README.md "$release/README.md"
+# Stable archive metadata; byte reproducibility also requires identical built runtime inputs.
+tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner -C "$stage" -cf "$stage/release.tar" "micromodem-$version"
+gzip -n "$stage/release.tar"
+archive="$root/dist-release/micromodem-$version-setup-$(uname -m).tar.gz"
+cp "$stage/release.tar.gz" "$archive.new"
+mv -f "$archive.new" "$archive"
+(
+  cd "$root/dist-release"
+  sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256.new"
+  mv -f "$(basename "$archive").sha256.new" "$(basename "$archive").sha256"
+)
+printf '%s\n' "$archive"

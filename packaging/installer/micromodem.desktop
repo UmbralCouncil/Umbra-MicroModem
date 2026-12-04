@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Umbra MicroModem
+Comment=Cellular gateway control center
+Exec=micromodem-gui
+Icon=micromodem
+Categories=Network;
+Terminal=false

@@ -1,0 +1,19 @@
+[Unit]
+Description=Umbra MicroModem scoped privileged helper
+Requires=micromodem.socket
+After=docker.service
+[Service]
+ExecStartPre=/usr/local/libexec/micromodem/micromodem-helper-rs --migrate-legacy
+ExecStart=/usr/local/libexec/micromodem/micromodem-helper-rs
+User=root
+Group=root
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=true
+PrivateTmp=yes
+ConfigurationDirectory=micromodem
+ConfigurationDirectoryMode=0700
+StateDirectory=micromodem
+StateDirectoryMode=0700
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6

@@ -1,7 +1,15 @@
 /target/
 /target-portable/
+/packaging/rust-backend/target/
 /dist/
+/dist-electron/
+/dist-release/
+/node_modules/
 /.cargo-release/
 /result
+/result-disk
 /gateway/.env
 /gateway/runtime/
+
+__pycache__/
+*.pyc

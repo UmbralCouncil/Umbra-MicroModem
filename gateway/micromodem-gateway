@@ -1,17 +1,105 @@
 #!/bin/sh
 set -eu
 
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-env_file="$script_dir/.env"
-compose_file="$script_dir/compose.yml"
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+state_dir=${MICROMODEM_STATE_DIR:-$script_dir}
+assets_dir=${MICROMODEM_ASSETS_DIR:-$script_dir}
+env_file="$state_dir/.env"
+compose_file="$assets_dir/compose.yml"
+resolvconf_bin=${MICROMODEM_RESOLVCONF:-resolvconf}
 table_id=109
+host_tunnel_table=110
+host_route_table=111
 rule_priority=10900
 resolver_rule_priority=10899
+build_rule_priority=10898
+downstream_rule_priority=10897
+extra_rule_priority=10903
+extra_downstream_rule_priority=10893
+host_route_protocol=186
 tun_if=mm-tun0
-runtime_dir="$script_dir/runtime"
+host_if=mm-host0
+host_gateway_if=mm-host-gw0
+host_addr=10.78.0.2
+host_gateway_addr=10.78.0.1
+host_transit_addr=10.78.0.6
+host_namespace_addr=10.78.0.5
+host_namespace=mm-host-ns
+host_namespace_if=mm-client0
+host_namespace_out_if=mm-exit0
+# Match the key used by the existing per-user gateway. During migration the
+# running gateway can leave this exclusive openresolv entry in place.
+host_dns_key=mm-host0.micromodem
+previous_host_dns_key=mm-host0
+host_rule_priority=10901
+proxy_rule_priority=10896
+host_fallback_priority=32765
+waydroid_if=waydroid0
+waydroid_subnet=192.168.240.0/24
+waydroid_rule_priority=10902
+waydroid_local_priority=10894
+waydroid_table=113
+runtime_dir="$state_dir/runtime"
 forwarding_state="$runtime_dir/ip_forward.before"
 managed_state="$runtime_dir/downstream-managed.before"
 mtu_state="$runtime_dir/downstream-mtu.before"
+extra_managed_state="$runtime_dir/ethernet-managed.before"
+extra_mtu_state="$runtime_dir/ethernet-mtu.before"
+blocklist="$state_dir/blocked-clients"
+ssh_allowlist="$state_dir/ssh-clients"
+
+configure_waydroid() {
+  [ -f "$state_dir/route-waydroid" ] || return 0
+  ip link show dev "$waydroid_if" >/dev/null 2>&1 || return 0
+  ip link show dev "$tun_if" >/dev/null 2>&1 || return 0
+  ip rule del priority "$waydroid_local_priority" 2>/dev/null || true
+  ip rule del priority "$waydroid_rule_priority" 2>/dev/null || true
+  ip rule add priority "$waydroid_local_priority" to "$waydroid_subnet" lookup main
+  ip route replace table "$waydroid_table" default dev "$tun_if"
+  ip route replace prohibit default metric 32760 table "$waydroid_table"
+  ip rule add priority "$waydroid_rule_priority" iif "$waydroid_if" lookup "$waydroid_table"
+  ip route replace table "$table_id" "$waydroid_subnet" dev "$waydroid_if" scope link
+}
+
+clear_waydroid() {
+  ip rule del priority "$waydroid_local_priority" 2>/dev/null || true
+  ip rule del priority "$waydroid_rule_priority" 2>/dev/null || true
+  ip route flush table "$waydroid_table" 2>/dev/null || true
+  ip route del table "$table_id" "$waydroid_subnet" 2>/dev/null || true
+}
+
+configure_host_dns() {
+  if systemctl is-active --quiet systemd-resolved.service; then
+    printf 'resolved\n' > "$runtime_dir/dns-backend"
+    resolvectl dns "$host_if" "${DOWNSTREAM_ADDR%/*}"
+    resolvectl domain "$host_if" '~.'
+  elif command -v "$resolvconf_bin" >/dev/null 2>&1 && "$resolvconf_bin" --version 2>&1 | grep -qi openresolv; then
+    printf 'resolvconf\n' > "$runtime_dir/dns-backend"
+    printf 'nameserver %s\n' "${DOWNSTREAM_ADDR%/*}" | "$resolvconf_bin" -m 0 -x -a "$host_dns_key"
+  else
+    die 'No supported active DNS backend. Enable systemd-resolved or install openresolv before routing this computer.'
+  fi
+}
+
+clear_host_dns() {
+  backend=$(cat "$runtime_dir/dns-backend" 2>/dev/null || true)
+  case "$backend" in
+    resolved) resolvectl revert "$host_if" 2>/dev/null || true;;
+    resolvconf) "$resolvconf_bin" -f -d "$host_dns_key" 2>/dev/null || true;;
+    '')
+      # A prior interrupted run can leave our openresolv key behind even when
+      # the runtime marker is gone. Keep NetworkManager's independent key.
+      if command -v "$resolvconf_bin" >/dev/null 2>&1 && "$resolvconf_bin" --version 2>&1 | grep -qi openresolv; then
+        "$resolvconf_bin" -f -d "$host_dns_key" 2>/dev/null || true
+      fi
+      ;;
+  esac
+  # Remove the short-lived key used by earlier scoped-helper builds too.
+  if command -v "$resolvconf_bin" >/dev/null 2>&1 && "$resolvconf_bin" --version 2>&1 | grep -qi openresolv; then
+    "$resolvconf_bin" -f -d "$previous_host_dns_key" 2>/dev/null || true
+  fi
+  rm -f "$runtime_dir/dns-backend"
+}
 
 die() { echo "micromodem-gateway: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing command: $1"; }
@@ -30,6 +118,17 @@ remove_nixos_dhcp_rule() {
 remove_nixos_dns_rule() {
   nft -a list chain inet nixos-fw input-allow 2>/dev/null |
     awk '/comment "micromodem-dns"/ { print $NF }' |
+    while IFS= read -r handle; do
+      case "$handle" in
+        ''|*[!0-9]*) ;;
+        *) nft delete rule inet nixos-fw input-allow handle "$handle" 2>/dev/null || true ;;
+      esac
+    done
+}
+
+remove_nixos_ssh_rules() {
+  nft -a list chain inet nixos-fw input-allow 2>/dev/null |
+    awk '/comment "micromodem-ssh"/ { print $NF }' |
     while IFS= read -r handle; do
       case "$handle" in
         ''|*[!0-9]*) ;;
@@ -60,15 +159,78 @@ load_config() {
   : "${DOWNSTREAM_IF:?DOWNSTREAM_IF is required}"
   : "${DOWNSTREAM_ADDR:=10.77.0.1/24}"
   : "${DOWNSTREAM_SUBNET:=10.77.0.0/24}"
+  : "${ETHERNET_IF:=}"
+  : "${ETHERNET_ADDR:=10.79.0.1/24}"
+  : "${ETHERNET_SUBNET:=10.79.0.0/24}"
   : "${TUN_MTU:=1400}"
   : "${CLIENT_MTU:=$TUN_MTU}"
+  : "${SOCKS5_UDP_ADDR:=$SOCKS5_ADDR}"
+  : "${ROUTE_HOST:=0}"
+  : "${DOCKER_PROXY_ENABLED:=1}"
+  : "${BUILD_HTTP_PROXY:=http://$SOCKS5_ADDR:${SOCKS5_PORT:-8228}}"
+  : "${BUILD_HTTPS_PROXY:=$BUILD_HTTP_PROXY}"
+  : "${BUILD_ALL_PROXY:=socks5h://$SOCKS5_ADDR:${SOCKS5_PORT:-8228}}"
+  export BUILD_HTTP_PROXY BUILD_HTTPS_PROXY BUILD_ALL_PROXY SOCKS5_UDP_ADDR
   case "$DOWNSTREAM_IF" in *[!A-Za-z0-9_.:-]*) die "invalid DOWNSTREAM_IF";; esac
+  case "$ETHERNET_IF" in *[!A-Za-z0-9_.:-]*) die "invalid ETHERNET_IF";; esac
+  [ -z "$ETHERNET_IF" ] || [ "$ETHERNET_IF" != "$DOWNSTREAM_IF" ] || die "ETHERNET_IF must differ from DOWNSTREAM_IF"
+  [ -z "$ETHERNET_IF" ] || [ "$ETHERNET_SUBNET" != "$DOWNSTREAM_SUBNET" ] || die "Ethernet and main output subnets must differ"
   case "$SOCKS5_ADDR" in *[!0-9a-fA-F:.]*) die "SOCKS5_ADDR must be an IP address";; esac
   case "$TUN_MTU:$CLIENT_MTU" in *[!0-9:]*) die "TUN_MTU and CLIENT_MTU must be numbers";; esac
+  case "${SOCKS5_PORT:-8228}" in ''|*[!0-9]*) die "SOCKS5_PORT must be a number";; esac
+  case "$ROUTE_HOST" in 0|1) ;; *) die "ROUTE_HOST must be 0 or 1";; esac
+  if [ "$ROUTE_HOST" = 1 ]; then
+    case "$SOCKS5_ADDR" in *:*) die "routing this computer currently requires an IPv4 SOCKS5 address";; esac
+  fi
+}
+
+configure_docker_proxy() {
+  [ "${DOCKER_PROXY_ENABLED:-1}" = 1 ] || return 0
+  need systemctl
+  proxy="http://$SOCKS5_ADDR:${SOCKS5_PORT:-8228}"
+  new_dropin="$runtime_dir/docker-proxy.conf.new"
+  mkdir -p "$runtime_dir"
+  umask 022
+  {
+    echo '[Service]'
+    echo "Environment=\"HTTP_PROXY=$proxy\""
+    echo "Environment=\"HTTPS_PROXY=$proxy\""
+    echo "Environment=\"NO_PROXY=localhost,127.0.0.1,::1,$SOCKS5_ADDR\""
+  } > "$new_dropin"
+  dropin_dir=/etc/systemd/system/docker.service.d
+  if ! mkdir -p "$dropin_dir" 2>/dev/null || ! touch "$dropin_dir/.micromodem-write-test" 2>/dev/null; then
+    dropin_dir=/run/systemd/system/docker.service.d
+    mkdir -p "$dropin_dir"
+  else
+    rm -f "$dropin_dir/.micromodem-write-test"
+  fi
+  dropin="$dropin_dir/micromodem-proxy.conf"
+  if [ ! -f "$dropin" ] || ! cmp -s "$new_dropin" "$dropin"; then
+    cp "$new_dropin" "$dropin"
+    systemctl daemon-reload
+    systemctl restart docker.service
+  fi
+  rm -f "$new_dropin"
+  echo "Docker pulls now use $proxy."
 }
 
 compose() {
-  docker compose --env-file "$env_file" -f "$compose_file" "$@"
+  # BuildKit can obtain Docker Hub auth tokens in the Compose client process.
+  # Docker daemon proxy settings alone do not cover that request.
+  (
+    HTTP_PROXY=$BUILD_HTTP_PROXY HTTPS_PROXY=$BUILD_HTTPS_PROXY ALL_PROXY=$BUILD_ALL_PROXY
+    http_proxy=$BUILD_HTTP_PROXY https_proxy=$BUILD_HTTPS_PROXY all_proxy=$BUILD_ALL_PROXY
+    NO_PROXY="localhost,127.0.0.1,::1,$SOCKS5_ADDR"
+    no_proxy=$NO_PROXY
+    export HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
+    if docker compose version >/dev/null 2>&1; then
+      docker compose --project-name micromodem --env-file "$env_file" -f "$compose_file" "$@"
+    elif command -v docker-compose >/dev/null 2>&1; then
+      docker-compose --project-name micromodem --env-file "$env_file" -f "$compose_file" "$@"
+    else
+      die "Docker Compose is unavailable (install the Compose plugin or docker-compose)"
+    fi
+  )
 }
 
 wait_for_tun() {
@@ -82,13 +244,30 @@ wait_for_tun() {
 
 start() {
   [ "$(id -u)" -eq 0 ] || die "start must run as root"
-  need docker; need ip; need nft
+  need docker; need ip; need nft; need cmp; need systemctl
   load_config
+  if [ "$ROUTE_HOST" = 1 ]; then
+    if systemctl is-active --quiet systemd-resolved.service; then
+      need resolvectl
+    else
+      command -v "$resolvconf_bin" >/dev/null 2>&1 && "$resolvconf_bin" --version 2>&1 | grep -qi openresolv || die 'Routing this computer requires active systemd-resolved or openresolv'
+    fi
+  fi
+  # Restore the uplink resolver before BuildKit needs to fetch the downstream
+  # base image. The Umbra MicroModem DNS server starts only after that build succeeds.
+  clear_host_dns
+  configure_docker_proxy
   [ -c /dev/net/tun ] || die "/dev/net/tun is unavailable"
   ip link show dev "$DOWNSTREAM_IF" >/dev/null 2>&1 || die "interface not found: $DOWNSTREAM_IF"
-  upstream_if=$(ip route get "$SOCKS5_ADDR" | awk '{ for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+  if [ -n "$ETHERNET_IF" ]; then
+    ip link show dev "$ETHERNET_IF" >/dev/null 2>&1 || die "interface not found: $ETHERNET_IF"
+  fi
+  upstream_route=$(ip -4 route get "$SOCKS5_ADDR")
+  upstream_if=$(printf '%s\n' "$upstream_route" | awk '{ for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+  upstream_via=$(printf '%s\n' "$upstream_route" | awk '{ for (i = 1; i <= NF; i++) if ($i == "via") { print $(i + 1); exit } }')
   [ -n "$upstream_if" ] || die "no route to SOCKS5 server $SOCKS5_ADDR"
   [ "$upstream_if" != "$DOWNSTREAM_IF" ] || die "upstream and downstream both resolve to $DOWNSTREAM_IF"
+  [ -z "$ETHERNET_IF" ] || [ "$upstream_if" != "$ETHERNET_IF" ] || die "Ethernet client interface is the proxy uplink"
 
   # NetworkManager and hostapd cannot both own the AP interface. Remember the
   # state and release it before assigning the gateway address.
@@ -102,15 +281,31 @@ start() {
     nmcli device disconnect "$DOWNSTREAM_IF" >/dev/null 2>&1 || true
     nmcli device set "$DOWNSTREAM_IF" managed no
   fi
+  if [ -n "$ETHERNET_IF" ]; then
+    if [ ! -f "$extra_mtu_state" ]; then
+      ip -o link show dev "$ETHERNET_IF" | awk '{ for (i=1; i<=NF; i++) if ($i == "mtu") { print $(i+1); exit } }' > "$extra_mtu_state"
+    fi
+    if command -v nmcli >/dev/null 2>&1; then
+      nmcli -g GENERAL.NM-MANAGED device show "$ETHERNET_IF" 2>/dev/null > "$extra_managed_state" || true
+      nmcli device disconnect "$ETHERNET_IF" >/dev/null 2>&1 || true
+      nmcli device set "$ETHERNET_IF" managed no
+    fi
+  fi
   command -v rfkill >/dev/null 2>&1 && rfkill unblock wifi || true
 
-  compose up -d --build tunnel
+  compose up -d tunnel
   wait_for_tun
 
   ip address flush dev "$DOWNSTREAM_IF" scope global
   ip address replace "$DOWNSTREAM_ADDR" dev "$DOWNSTREAM_IF"
   ip link set dev "$DOWNSTREAM_IF" mtu "$CLIENT_MTU"
   ip link set dev "$DOWNSTREAM_IF" up
+  if [ -n "$ETHERNET_IF" ]; then
+    ip address flush dev "$ETHERNET_IF" scope global
+    ip address replace "$ETHERNET_ADDR" dev "$ETHERNET_IF"
+    ip link set dev "$ETHERNET_IF" mtu "$CLIENT_MTU"
+    ip link set dev "$ETHERNET_IF" up
+  fi
   if [ ! -f "$forwarding_state" ]; then
     sysctl -n net.ipv4.ip_forward > "$forwarding_state"
   fi
@@ -118,45 +313,181 @@ start() {
 
   ip rule del priority "$rule_priority" 2>/dev/null || true
   ip rule del priority "$resolver_rule_priority" 2>/dev/null || true
+  ip rule del priority "$build_rule_priority" 2>/dev/null || true
+  ip rule del priority "$downstream_rule_priority" 2>/dev/null || true
+  ip rule del priority "$extra_rule_priority" 2>/dev/null || true
+  ip rule del priority "$extra_downstream_rule_priority" 2>/dev/null || true
+  ip rule del priority "$host_rule_priority" 2>/dev/null || true
+  ip rule del priority "$proxy_rule_priority" 2>/dev/null || true
+  clear_waydroid
+  ip rule del priority "$host_fallback_priority" iif lo lookup "$host_route_table" 2>/dev/null || true
   ip route flush table "$table_id" 2>/dev/null || true
+  ip route flush table "$host_tunnel_table" 2>/dev/null || true
+  ip route flush table "$host_route_table" 2>/dev/null || true
   # `replace` creates the otherwise absent numeric FIB table and makes restart
   # idempotent after an interrupted previous run.
   ip route replace table "$table_id" "$DOWNSTREAM_SUBNET" dev "$DOWNSTREAM_IF" scope link
+  if [ -n "$ETHERNET_IF" ]; then
+    ip route replace table "$table_id" "$ETHERNET_SUBNET" dev "$ETHERNET_IF" scope link
+    ip rule add priority "$extra_downstream_rule_priority" to "$ETHERNET_SUBNET" lookup main
+    ip rule add priority "$extra_rule_priority" iif "$ETHERNET_IF" lookup "$table_id"
+  fi
   ip route replace table "$table_id" default dev "$tun_if"
+  # Always return gateway-originated replies (notably DNS) directly to clients.
+  # NetworkManager can briefly remove the custom-table connected route while a
+  # Wi-Fi adapter transitions into AP mode, but the kernel's main connected
+  # route remains authoritative for the downstream subnet.
+  ip rule add priority "$downstream_rule_priority" to "$DOWNSTREAM_SUBNET" lookup main
   ip rule add priority "$rule_priority" iif "$DOWNSTREAM_IF" lookup "$table_id"
   # The local resolver binds its upstream TCP connections to the gateway
   # address, keeping DNS inside the same SOCKS tunnel as client traffic.
   ip rule add priority "$resolver_rule_priority" from "${DOWNSTREAM_ADDR%/*}/32" lookup "$table_id"
+  configure_waydroid
+  if [ "$ROUTE_HOST" = 1 ]; then
+    # A small network namespace acts as a virtual Ethernet router. One veth
+    # receives locally generated traffic; a second returns it to the root
+    # namespace as ordinary forwarded/downstream traffic.
+    ip netns del "$host_namespace" 2>/dev/null || true
+    ip link del "$host_if" 2>/dev/null || true
+    ip link del "$host_gateway_if" 2>/dev/null || true
+    ip netns add "$host_namespace"
+    ip link add "$host_if" type veth peer name "$host_namespace_if"
+    ip link set "$host_namespace_if" netns "$host_namespace"
+    ip link add "$host_gateway_if" type veth peer name "$host_namespace_out_if"
+    ip link set "$host_namespace_out_if" netns "$host_namespace"
+    ip address add "$host_addr/30" dev "$host_if"
+    ip address add "$host_transit_addr/30" dev "$host_gateway_if"
+    ip link set "$host_if" mtu "$CLIENT_MTU" up
+    ip link set "$host_gateway_if" mtu "$CLIENT_MTU" up
+    ip -n "$host_namespace" link set lo up
+    ip -n "$host_namespace" address add "$host_gateway_addr/30" dev "$host_namespace_if"
+    ip -n "$host_namespace" address add "$host_namespace_addr/30" dev "$host_namespace_out_if"
+    ip -n "$host_namespace" link set "$host_namespace_if" mtu "$CLIENT_MTU" up
+    ip -n "$host_namespace" link set "$host_namespace_out_if" mtu "$CLIENT_MTU" up
+    ip netns exec "$host_namespace" sysctl -w net.ipv4.ip_forward=1 >/dev/null
+    ip -n "$host_namespace" route replace default via "$host_transit_addr" dev "$host_namespace_out_if"
+    sysctl -w "net.ipv4.conf.$host_gateway_if.rp_filter=0" >/dev/null
+    sysctl -w "net.ipv4.conf.$host_gateway_if.accept_local=1" >/dev/null
+    ip route replace table "$host_tunnel_table" default dev "$tun_if"
+    ip route replace table "$host_route_table" "$host_gateway_addr/32" dev "$host_if" scope link src "$host_addr"
+    ip route replace table "$host_route_table" default via "$host_gateway_addr" dev "$host_if" src "$host_addr"
+    ip rule add priority "$host_rule_priority" iif "$host_gateway_if" lookup "$host_tunnel_table"
+
+    # The SOCKS transport must remain on the physical USB uplink or the tunnel
+    # would consume its own connection recursively.
+    ip route del "$SOCKS5_ADDR/32" proto "$host_route_protocol" 2>/dev/null || true
+    # Some DHCP configurations report the proxy itself as the next hop when it
+    # is also the uplink gateway.  Routing an address via itself is invalid;
+    # pin that endpoint directly to the discovered uplink instead.
+    if [ -n "$upstream_via" ] && [ "$upstream_via" != "$SOCKS5_ADDR" ]; then
+      ip route add "$SOCKS5_ADDR/32" via "$upstream_via" dev "$upstream_if" proto "$host_route_protocol" metric 4
+    else
+      ip route add "$SOCKS5_ADDR/32" dev "$upstream_if" proto "$host_route_protocol" metric 4
+    fi
+    ip rule add priority "$proxy_rule_priority" to "$SOCKS5_ADDR" lookup main
+    # This fallback transparently feeds host traffic into the veth client.
+    ip rule add priority "$host_fallback_priority" iif lo lookup "$host_route_table"
+  fi
 
   nft delete table inet micromodem 2>/dev/null || true
   nft -f - <<EOF
 table inet micromodem {
+  set blocked_clients {
+    type ether_addr
+  }
+  set ssh_clients {
+    type ether_addr
+  }
   chain forward {
     type filter hook forward priority -5; policy accept;
+    iifname "$waydroid_if" meta nfproto ipv6 drop
+    iifname "mm-svc0" oifname "$tun_if" accept
+    iifname "mm-svc0" drop
+    iifname "$DOWNSTREAM_IF" ether saddr @blocked_clients counter drop
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" ether saddr @blocked_clients counter drop}
     iifname "$DOWNSTREAM_IF" oifname "$tun_if" tcp flags syn tcp option maxseg size set rt mtu
     iifname "$DOWNSTREAM_IF" oifname "$tun_if" counter accept
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" oifname \"$tun_if\" tcp flags syn tcp option maxseg size set rt mtu}
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" oifname \"$tun_if\" counter accept}
+    ${ETHERNET_IF:+iifname \"$tun_if\" oifname \"$ETHERNET_IF\" counter accept}
     iifname "$tun_if" oifname "$DOWNSTREAM_IF" counter accept
+    iifname "$host_gateway_if" oifname "$tun_if" tcp flags syn tcp option maxseg size set rt mtu
+    iifname "$host_gateway_if" oifname "$tun_if" counter accept
+    iifname "$waydroid_if" oifname "$tun_if" tcp flags syn tcp option maxseg size set rt mtu
+    iifname "$waydroid_if" oifname "$tun_if" counter accept
+    iifname "$tun_if" oifname "$waydroid_if" counter accept
     iifname "$DOWNSTREAM_IF" drop
     oifname "$DOWNSTREAM_IF" drop
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" drop}
+    ${ETHERNET_IF:+oifname \"$ETHERNET_IF\" drop}
   }
   chain input {
     type filter hook input priority -5; policy accept;
+    iifname "$waydroid_if" meta nfproto ipv6 drop
+    iifname "mm-svc0" ip daddr ${DOWNSTREAM_ADDR%/*} meta l4proto { tcp, udp } th dport 53 accept
+    iifname "mm-svc0" drop
+    iifname "$DOWNSTREAM_IF" ether saddr @blocked_clients counter drop
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" ether saddr @blocked_clients counter drop}
+    iifname "$DOWNSTREAM_IF" meta nfproto ipv6 drop
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" meta nfproto ipv6 drop}
     iifname "$DOWNSTREAM_IF" udp dport { 67, 68 } accept
     iifname "$DOWNSTREAM_IF" ip daddr ${DOWNSTREAM_ADDR%/*} meta l4proto { tcp, udp } th dport 53 accept
     iifname "$DOWNSTREAM_IF" ip daddr ${DOWNSTREAM_ADDR%/*} icmp type echo-request accept
+    iifname "$DOWNSTREAM_IF" ether saddr @ssh_clients ip daddr ${DOWNSTREAM_ADDR%/*} tcp dport 22 accept
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" udp dport 67 accept}
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" udp dport 68 accept}
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" ip daddr ${ETHERNET_ADDR%/*} tcp dport 53 accept}
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" ip daddr ${ETHERNET_ADDR%/*} udp dport 53 accept}
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" ip daddr ${ETHERNET_ADDR%/*} icmp type echo-request accept}
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" ether saddr @ssh_clients ip daddr ${ETHERNET_ADDR%/*} tcp dport 22 accept}
+    ${ETHERNET_IF:+iifname \"$ETHERNET_IF\" drop}
     iifname "$DOWNSTREAM_IF" drop
   }
 }
 EOF
+  if [ -f "$blocklist" ]; then
+    while IFS= read -r blocked_mac; do
+      case "$blocked_mac" in
+        [0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+          nft add element inet micromodem blocked_clients "{ $blocked_mac }"
+          ;;
+      esac
+    done < "$blocklist"
+  fi
+  if [ -f "$ssh_allowlist" ]; then
+    while IFS= read -r ssh_mac; do
+      case "$ssh_mac" in
+        [0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+          nft add element inet micromodem ssh_clients "{ $ssh_mac }"
+          ;;
+      esac
+    done < "$ssh_allowlist"
+  fi
   # NixOS evaluates its own input base chain after ours. An accept verdict in
   # one base chain is not final, so explicitly permit DHCP in input-allow.
   if nft list chain inet nixos-fw input-allow >/dev/null 2>&1; then
     remove_nixos_dhcp_rule
     remove_nixos_dns_rule
+    remove_nixos_ssh_rules
     nft -f - <<EOF
 add rule inet nixos-fw input-allow iifname "$DOWNSTREAM_IF" udp dport 67 accept comment "micromodem-dhcp"
 add rule inet nixos-fw input-allow iifname "$DOWNSTREAM_IF" ip daddr ${DOWNSTREAM_ADDR%/*} meta l4proto { tcp, udp } th dport 53 accept comment "micromodem-dns"
+${ETHERNET_IF:+add rule inet nixos-fw input-allow iifname \"$ETHERNET_IF\" udp dport 67 accept comment "micromodem-dhcp"}
+${ETHERNET_IF:+add rule inet nixos-fw input-allow iifname \"$ETHERNET_IF\" ip daddr ${ETHERNET_ADDR%/*} tcp dport 53 accept comment \"micromodem-dns\"}
+${ETHERNET_IF:+add rule inet nixos-fw input-allow iifname \"$ETHERNET_IF\" ip daddr ${ETHERNET_ADDR%/*} udp dport 53 accept comment \"micromodem-dns\"}
 EOF
+    if [ -f "$ssh_allowlist" ]; then
+      while IFS= read -r ssh_mac; do
+        case "$ssh_mac" in
+          [0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+            nft add rule inet nixos-fw input-allow iifname "$DOWNSTREAM_IF" ether saddr "$ssh_mac" ip daddr "${DOWNSTREAM_ADDR%/*}" tcp dport 22 accept comment "micromodem-ssh"
+            if [ -n "$ETHERNET_IF" ]; then
+              nft add rule inet nixos-fw input-allow iifname "$ETHERNET_IF" ether saddr "$ssh_mac" ip daddr "${ETHERNET_ADDR%/*}" tcp dport 22 accept comment "micromodem-ssh"
+            fi
+            ;;
+        esac
+      done < "$ssh_allowlist"
+    fi
   fi
   # Replies emerge from the TUN with arbitrary Internet source addresses. The
   # strict NixOS rpfilter would compare those against the RNDIS default route
@@ -166,23 +497,90 @@ EOF
     nft -f - <<EOF
 add rule inet nixos-fw rpfilter-allow iifname "$tun_if" accept comment "micromodem-rpfilter"
 EOF
+    if [ "$ROUTE_HOST" = 1 ]; then
+      nft add rule inet nixos-fw rpfilter-allow iifname "$host_gateway_if" accept comment "micromodem-rpfilter"
+    fi
   fi
-  compose up -d --build downstream
-  echo "MicroModem is routing $DOWNSTREAM_IF through SOCKS5 at $SOCKS5_ADDR:${SOCKS5_PORT:-8228}."
+  # Docker builds originate in its private 172.16.0.0/12 address space. Route
+  # that traffic through the live SOCKS TUN while Compose bootstraps the local
+  # Alpine image; remove the narrowly scoped rule immediately afterward.
+  ip rule del priority "$build_rule_priority" 2>/dev/null || true
+  ip rule add priority "$build_rule_priority" from 172.16.0.0/12 lookup "$table_id"
+  downstream_status=0
+  # Reuse the local image on routine restarts. Compose builds it automatically
+  # on a clean installation where no image exists, without making every start
+  # depend on Docker Hub as an unconditional `--build` would.
+  compose up -d downstream || downstream_status=$?
+  ip rule del priority "$build_rule_priority" 2>/dev/null || true
+  [ "$downstream_status" -eq 0 ] || return "$downstream_status"
+  # The downstream resolver does not exist until this container is running.
+  # BuildKit may need the host resolver to fetch the image before then.
+  if [ "$ROUTE_HOST" = 1 ]; then
+    configure_host_dns
+  fi
+  if [ "$ROUTE_HOST" = 1 ]; then
+    echo "This computer is attached to Umbra MicroModem through virtual Ethernet $host_if."
+  else
+    echo "Umbra MicroModem is routing $DOWNSTREAM_IF through SOCKS5 at $SOCKS5_ADDR:${SOCKS5_PORT:-8228}."
+  fi
 }
 
 stop() {
   [ "$(id -u)" -eq 0 ] || die "stop must run as root"
   load_config
+  clear_host_dns
+  ip route del "$SOCKS5_ADDR/32" proto "$host_route_protocol" 2>/dev/null || true
+  ip rule del priority "$host_rule_priority" 2>/dev/null || true
+  clear_waydroid
+  ip rule del priority "$proxy_rule_priority" 2>/dev/null || true
+  ip rule del priority "$host_fallback_priority" iif lo lookup "$host_route_table" 2>/dev/null || true
+  ip netns del mm-services 2>/dev/null || true
+  ip link del mm-svc0 2>/dev/null || true
+  nft -a list chain inet nixos-fw input-allow 2>/dev/null | awk '/comment "micromodem-services"/ { print $NF }' | while IFS= read -r handle; do
+    case "$handle" in ''|*[!0-9]*) ;; *) nft delete rule inet nixos-fw input-allow handle "$handle" 2>/dev/null || true;; esac
+  done
+  ip rule del priority 10904 2>/dev/null || true
+  ip route flush table 112 2>/dev/null || true
+  ip netns del "$host_namespace" 2>/dev/null || true
+  ip link del "$host_if" 2>/dev/null || true
+  ip link del "$host_gateway_if" 2>/dev/null || true
   compose down || true
+  # Previous Nix store paths produced different Compose project names. Remove
+  # only our two fixed-name containers after checking their service labels.
+  for component in tunnel downstream; do
+    name="micromodem-$component"
+    service=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$name" 2>/dev/null || true)
+    if [ "$service" = "$component" ]; then docker rm -f "$name" >/dev/null; fi
+  done
   nft delete table inet micromodem 2>/dev/null || true
   remove_nixos_dhcp_rule
   remove_nixos_dns_rule
+  remove_nixos_ssh_rules
   remove_nixos_rpfilter_rule
   ip rule del priority "$rule_priority" 2>/dev/null || true
   ip rule del priority "$resolver_rule_priority" 2>/dev/null || true
+  ip rule del priority "$build_rule_priority" 2>/dev/null || true
+  ip rule del priority "$downstream_rule_priority" 2>/dev/null || true
+  ip rule del priority "$extra_rule_priority" 2>/dev/null || true
+  ip rule del priority "$extra_downstream_rule_priority" 2>/dev/null || true
+  ip rule del priority "$host_rule_priority" 2>/dev/null || true
   ip route flush table "$table_id" 2>/dev/null || true
+  ip route flush table "$host_tunnel_table" 2>/dev/null || true
+  ip route flush table "$host_route_table" 2>/dev/null || true
   ip address del "$DOWNSTREAM_ADDR" dev "$DOWNSTREAM_IF" 2>/dev/null || true
+  if [ -n "$ETHERNET_IF" ]; then
+    ip address del "$ETHERNET_ADDR" dev "$ETHERNET_IF" 2>/dev/null || true
+    if [ -f "$extra_mtu_state" ]; then
+      previous_mtu=$(sed -n '1p' "$extra_mtu_state")
+      case "$previous_mtu" in ''|*[!0-9]*) ;; *) ip link set dev "$ETHERNET_IF" mtu "$previous_mtu" 2>/dev/null || true;; esac
+      rm -f "$extra_mtu_state"
+    fi
+    if command -v nmcli >/dev/null 2>&1 && [ -f "$extra_managed_state" ]; then
+      previous_managed=$(sed -n '1p' "$extra_managed_state")
+      case "$previous_managed" in yes|no) nmcli device set "$ETHERNET_IF" managed "$previous_managed" || true;; esac
+      rm -f "$extra_managed_state"
+    fi
+  fi
   if [ -f "$mtu_state" ]; then
     previous_mtu=$(sed -n '1p' "$mtu_state")
     case "$previous_mtu" in ''|*[!0-9]*) ;; *) ip link set dev "$DOWNSTREAM_IF" mtu "$previous_mtu" 2>/dev/null || true;; esac
@@ -201,28 +599,167 @@ stop() {
     case "$previous_forwarding" in 0|1) sysctl -w "net.ipv4.ip_forward=$previous_forwarding" >/dev/null;; esac
     rm -f "$forwarding_state"
   fi
-  echo "MicroModem gateway stopped and its network policy was removed."
+  echo "Umbra MicroModem gateway stopped and its network policy was removed."
 }
 
 status() {
-  load_config
-  containers=$(compose ps 2>&1) || { printf '%s\n' "$containers"; return 1; }
+  containers=$(docker ps --filter 'name=^/micromodem-(tunnel|downstream)$' --format '{{.Names}} {{.Status}}' 2>&1) || { printf '%s\n' "$containers"; return 1; }
   if ! printf '%s\n' "$containers" | grep -q 'micromodem-tunnel'; then
-    echo "MicroModem gateway is not running."
+    echo "Umbra MicroModem gateway is not running."
     return 0
   fi
   printf '%s\n' "$containers"
+  if ! printf '%s\n' "$containers" | grep -q 'micromodem-downstream'; then
+    echo 'Umbra MicroModem gateway is not running completely: downstream container is missing.'
+    return 0
+  fi
   if ip rule show | grep "^${rule_priority}:"; then
     ip route show table "$table_id" 2>/dev/null || true
+    if ip link show dev "$host_if" >/dev/null 2>&1; then
+      echo "Transparent system tunnel is active through virtual Ethernet $host_if."
+    fi
   else
-    echo "Policy route is not installed."
+    echo "Umbra MicroModem gateway is not running completely: policy route is not installed."
   fi
 }
 
+desktop_user() {
+  uid=${PKEXEC_UID:-}
+  case "$uid" in ''|*[!0-9]*) die "could not identify the desktop user";; esac
+  getent passwd "$uid" | cut -d: -f1
+}
+
+setup_docker() {
+  [ "$(id -u)" -eq 0 ] || die "Docker setup must run as root"
+  need getent; need groupadd; need usermod
+  user=$(desktop_user)
+  [ -n "$user" ] || die "could not identify the desktop user"
+  getent group docker >/dev/null 2>&1 || groupadd --system docker
+  usermod -aG docker "$user"
+  echo "Docker access granted to $user. Sign out and back in, then use Recheck setup."
+}
+
+setup_linux_docker() {
+  [ "$(id -u)" -eq 0 ] || die "Docker setup must run as root"
+  need systemctl
+  if command -v pacman >/dev/null 2>&1; then
+    pacman -S --needed --noconfirm docker docker-compose
+  elif command -v apt-get >/dev/null 2>&1; then
+    apt-get update
+    apt-get install -y docker.io docker-compose
+  else
+    die "automatic Docker installation supports pacman and apt; install Docker Engine and Compose manually"
+  fi
+  systemctl enable --now docker.service
+  setup_docker
+}
+
+setup_docker_proxy() {
+  [ "$(id -u)" -eq 0 ] || die "Docker proxy setup must run as root"
+  load_config
+  configure_docker_proxy
+}
+
+device_policy() {
+  [ "$(id -u)" -eq 0 ] || die "$1 must run as root"
+  load_config
+  [ "${DOWNSTREAM_MODE:-ethernet}" = wifi ] || [ -n "$ETHERNET_IF" ] ||
+    die "per-device access requires Wi-Fi AP or a direct Ethernet client interface"
+  action=$1
+  mac=${2:-}
+  case "$mac" in
+    [0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]) ;;
+    *) die "invalid device MAC address" ;;
+  esac
+  mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+  mkdir -p "$runtime_dir"
+  policy_file=$blocklist
+  nft_set=blocked_clients
+  enabled_action=block
+  if [ "$action" = enable-ssh ] || [ "$action" = disable-ssh ]; then
+    policy_file=$ssh_allowlist
+    nft_set=ssh_clients
+    enabled_action=enable-ssh
+  fi
+  touch "$policy_file"
+  temporary="$runtime_dir/device-policy.new"
+  grep -Fivx "$mac" "$policy_file" > "$temporary" || true
+  if [ "$action" = "$enabled_action" ]; then
+    printf '%s\n' "$mac" >> "$temporary"
+  fi
+  sort -u "$temporary" > "$policy_file"
+  rm -f "$temporary"
+  chmod 0644 "$policy_file"
+  if nft list set inet micromodem "$nft_set" >/dev/null 2>&1; then
+    nft delete element inet micromodem "$nft_set" "{ $mac }" 2>/dev/null || true
+    if [ "$action" = "$enabled_action" ]; then
+      nft add element inet micromodem "$nft_set" "{ $mac }"
+    fi
+  fi
+  if [ "$nft_set" = ssh_clients ] && nft list chain inet nixos-fw input-allow >/dev/null 2>&1; then
+    remove_nixos_ssh_rules
+    while IFS= read -r ssh_mac; do
+      nft add rule inet nixos-fw input-allow iifname "$DOWNSTREAM_IF" ether saddr "$ssh_mac" ip daddr "${DOWNSTREAM_ADDR%/*}" tcp dport 22 accept comment "micromodem-ssh"
+      if [ -n "$ETHERNET_IF" ]; then
+        nft add rule inet nixos-fw input-allow iifname "$ETHERNET_IF" ether saddr "$ssh_mac" ip daddr "${ETHERNET_ADDR%/*}" tcp dport 22 accept comment "micromodem-ssh"
+      fi
+    done < "$ssh_allowlist"
+  fi
+  case "$action" in
+    block) message="Device $mac blocked." ;;
+    unblock) message="Device $mac unblocked." ;;
+    enable-ssh) message="SSH enabled for device $mac." ;;
+    disable-ssh) message="SSH disabled for device $mac." ;;
+  esac
+  echo "$message"
+}
+
+service_network() {
+  load_config
+  ip link show dev "$tun_if" >/dev/null 2>&1 || die 'Start the gateway first'
+  if ! ip netns list | awk '{print $1}' | grep -qx mm-services; then
+    ip netns add mm-services
+    ip link add mm-svc0 type veth peer name mm-svc1
+    ip link set mm-svc1 netns mm-services
+    ip address add 10.80.0.1/30 dev mm-svc0
+    ip link set mm-svc0 up
+    ip -n mm-services address add 10.80.0.2/30 dev mm-svc1
+    ip -n mm-services link set mm-svc1 up
+    ip -n mm-services link set lo up
+    ip -n mm-services route add default via 10.80.0.1
+    ip netns exec mm-services sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null
+  fi
+  ip rule del priority 10904 2>/dev/null || true
+  ip route replace table 112 default dev "$tun_if"
+  ip route replace prohibit default metric 32760 table 112
+  ip rule add priority 10904 iif mm-svc0 lookup 112
+  if nft list chain inet nixos-fw input-allow >/dev/null 2>&1 && ! nft list chain inet nixos-fw input-allow | grep -q 'comment "micromodem-services"'; then
+    nft add rule inet nixos-fw input-allow iifname mm-svc0 ip daddr "${DOWNSTREAM_ADDR%/*}" meta l4proto '{ tcp, udp }' th dport 53 accept comment micromodem-services
+  fi
+  mkdir -p /run/micromodem
+  printf 'nameserver %s\n' "${DOWNSTREAM_ADDR%/*}" > /run/micromodem/service-resolv.conf
+}
+
 case "${1:-}" in
-  start) start ;;
+  service-network) service_network ;;
+  route-waydroid)
+    load_config
+    ip link show dev "$tun_if" >/dev/null 2>&1 || die 'Start the gateway first'
+    ip link show dev "$waydroid_if" >/dev/null 2>&1 || die 'Waydroid network interface is unavailable'
+    touch "$state_dir/route-waydroid"
+    configure_waydroid || { rm -f "$state_dir/route-waydroid"; clear_waydroid; exit 1; }
+    ;;
+  unroute-waydroid) rm -f "$state_dir/route-waydroid"; clear_waydroid ;;
+  start) trap 'code=$?; if [ "$code" -ne 0 ]; then stop || true; fi; exit "$code"' EXIT; start ;;
   stop) stop ;;
-  restart) stop; start ;;
+  restart) stop; trap 'code=$?; if [ "$code" -ne 0 ]; then stop || true; fi; exit "$code"' EXIT; start ;;
   status) status ;;
-  *) echo "Usage: $0 {start|stop|restart|status}" >&2; exit 2 ;;
+  setup-docker) setup_docker ;;
+  setup-linux-docker) setup_linux_docker ;;
+  setup-docker-proxy) setup_docker_proxy ;;
+  block) device_policy block "${2:-}" ;;
+  unblock) device_policy unblock "${2:-}" ;;
+  enable-ssh) device_policy enable-ssh "${2:-}" ;;
+  disable-ssh) device_policy disable-ssh "${2:-}" ;;
+  *) echo "Usage: $0 {start|stop|restart|status|block MAC|unblock MAC|enable-ssh MAC|disable-ssh MAC|setup-docker|setup-linux-docker|setup-docker-proxy}" >&2; exit 2 ;;
 esac
