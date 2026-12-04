@@ -35,7 +35,7 @@ discovery are not guaranteed.
 ## Install the desktop and scoped gateway
 
 Build the setup archive with `./build-setup-release`, extract
-`dist-release/micromodem-1.0.0-setup-x86_64.tar.gz`, and run `./setup` from the
+`dist-release/micromodem-1.0.1-setup-x86_64.tar.gz`, and run `./setup` from the
 extracted directory. The Qt wizard supports NixOS and systemd-based FHS Linux;
 `./setup --cli` uses the same installation backend. On NixOS, select your host
 flake and use **Discover hosts**, or pass `--flake 'PATH#HOST'` in CLI mode.

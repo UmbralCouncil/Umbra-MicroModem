@@ -104,7 +104,7 @@
           };
           scanner = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
             pname = "micromodem-scanner";
-            version = "1.0.0";
+            version = "1.0.1";
             src = pkgs.lib.fileset.toSource {
               root = ./.;
               fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
@@ -112,10 +112,10 @@
             cargoLock.lockFile = ./Cargo.lock;
           };
           setup-runtime = pkgs.python3.withPackages (p: [ p.pyside6 ]);
-          release = pkgs.runCommand "micromodem-server-1.0.0" {
+          release = pkgs.runCommand "micromodem-server-1.0.1" {
             nativeBuildInputs = [ pkgs.gnutar pkgs.gzip ];
           } ''
-            release_root="$TMPDIR/micromodem-server-1.0.0"
+            release_root="$TMPDIR/micromodem-server-1.0.1"
             mkdir -p "$release_root/gateway/downstream" "$out"
             cp ${./gateway/compose.yml} "$release_root/gateway/compose.yml"
             cp ${./gateway/.env.example} "$release_root/gateway/.env.example"
@@ -126,9 +126,9 @@
             cp ${./gateway/RELEASE.md} "$release_root/README.md"
             chmod 0755 "$release_root/micromodem" "$release_root/gateway/micromodem-gateway" \
               "$release_root/gateway/downstream/entrypoint.sh"
-            tar -C "$TMPDIR" -czf "$out/micromodem-server-1.0.0.tar.gz" micromodem-server-1.0.0
-            sha256sum "$out/micromodem-server-1.0.0.tar.gz" \
-              > "$out/micromodem-server-1.0.0.tar.gz.sha256"
+            tar -C "$TMPDIR" -czf "$out/micromodem-server-1.0.1.tar.gz" micromodem-server-1.0.1
+            sha256sum "$out/micromodem-server-1.0.1.tar.gz" \
+              > "$out/micromodem-server-1.0.1.tar.gz.sha256"
           '';
           default = release;
         });

@@ -1,7 +1,7 @@
 {
   "name": "micromodem",
   "desktopName": "micromodem.desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Desktop control center for Umbra MicroModem",
   "main": "dist-electron/main.cjs",

@@ -11,7 +11,7 @@ case "$device" in /dev/disk/by-id/ata-*) ;; *) echo 'Pass a stable SATA by-id di
 
 "$repo/build-setup-release"
 stage=$(mktemp -d /tmp/umbra-micromodem-disk.XXXXXX)
-archive="$repo/dist-release/micromodem-1.0.0-setup-$(uname -m).tar.gz"
+archive="$repo/dist-release/micromodem-1.0.1-setup-$(uname -m).tar.gz"
 tar -xzf "$archive" --strip-components=1 -C "$stage"
 cp "$repo/packaging/image/flake.nix" "$stage/flake.nix"
 cp /etc/nixos/umbra/flake.lock "$stage/flake.lock"
